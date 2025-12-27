@@ -20,7 +20,29 @@
         <h1 class="logo">Mirai Stream</h1>
       </div>
       <div class="header-right">
-        <span id="status-indicator" class="status offline">Disconnected</span>
+        <button id="theme-toggle" class="btn btn-icon" title="Toggle theme">
+          <svg id="theme-icon-dark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18"
+            height="18">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+          <svg id="theme-icon-light" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18"
+            height="18" style="display: none;">
+            <circle cx="12" cy="12" r="5" />
+            <line x1="12" y1="1" x2="12" y2="3" />
+            <line x1="12" y1="21" x2="12" y2="23" />
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+            <line x1="1" y1="12" x2="3" y2="12" />
+            <line x1="21" y1="12" x2="23" y2="12" />
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+          </svg>
+        </button>
+        <div id="user-profile" class="user-profile" style="display: none;">
+          <img id="user-photo" src="" alt="Profile" class="user-photo">
+          <span id="user-name" class="user-name">User</span>
+        </div>
+        <span id="status-indicator" class="status offline" style="display: none;">Disconnected</span>
         <button id="logout-btn" class="btn btn-ghost" style="display: none;">Logout</button>
       </div>
     </header>
@@ -122,13 +144,20 @@
         </button>
         <h3 class="player-header__title" id="player-title">Now Playing</h3>
         <div class="player-header__actions">
-          <button id="play-vlc" class="btn btn-secondary" title="Open in VLC">
+          <!-- Audio Track Selector -->
+          <div class="audio-track-selector" id="audio-track-container" style="display: none;">
+            <label for="audio-track-select">Audio:</label>
+            <select id="audio-track-select" class="audio-track-dropdown">
+              <option value="0">Default</option>
+            </select>
+          </div>
+          <button id="play-vlc" class="btn btn-secondary" title="Open in VLC (multi-audio support)">
             <svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16">
               <path d="M8 5v14l11-7z" />
             </svg>
             VLC
           </button>
-          <button id="play-mpv" class="btn btn-secondary" title="Open in mpv">
+          <button id="play-mpv" class="btn btn-secondary" title="Open in mpv (multi-audio support)">
             <svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16">
               <path d="M8 5v14l11-7z" />
             </svg>
@@ -139,6 +168,9 @@
       </div>
       <div class="player-main">
         <video id="video-player" controls autoplay></video>
+      </div>
+      <div class="player-tip" id="player-tip" style="display: none;">
+        <span>💡 For multi-audio selection, use VLC or mpv player</span>
       </div>
     </section>
 

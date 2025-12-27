@@ -1,29 +1,34 @@
 /**
  * TeleDrive - Frontend JavaScript
- * Movie streaming UI with OMDB integration for poster/metadata
+ * Movie streaming UI with Pyrogram backend
+ * Uses HTTP API instead of Tauri invoke for backend communication
  */
 
-const { invoke } = window.__TAURI__.core;
+// ===========================================
+// CONFIGURATION
+// ===========================================
 
-// Configuration
-const HARDCODED_API_ID = REDACTED_API_ID;
-const HARDCODED_API_HASH = 'REDACTED_API_HASH';
+const BACKEND_URL = 'http://127.0.0.1:8765';
 const OMDB_API_KEY = 'e0fcddee';
 const OMDB_BASE_URL = 'https://www.omdbapi.com/';
 
-// State
+// ===========================================
+// STATE
+// ===========================================
+
 let mediaFiles = [];
-let movieCache = new Map(); // Cache OMDB results
+let movieCache = new Map();
 let isLoading = false;
 let lastMessageId = 0;
 let hasMoreFiles = true;
 let currentSort = 'date-desc';
-let streamingPort = null;
-let currentFileId = null;
+let currentMessageId = null;
 let currentStreamUrl = null;
-let hoverTimeout = null;
 
-// DOM Elements
+// ===========================================
+// DOM ELEMENTS
+// ===========================================
+
 const elements = {
     // Auth
     authScreen: document.getElementById('auth-screen'),
@@ -68,7 +73,58 @@ const elements = {
     playVlc: document.getElementById('play-vlc'),
     playMpv: document.getElementById('play-mpv'),
     copyUrl: document.getElementById('copy-url'),
+
+    // Theme
+    themeToggle: document.getElementById('theme-toggle'),
+    themeIconDark: document.getElementById('theme-icon-dark'),
+    themeIconLight: document.getElementById('theme-icon-light'),
+
+    // User Profile
+    userProfile: document.getElementById('user-profile'),
+    userPhoto: document.getElementById('user-photo'),
+    userName: document.getElementById('user-name'),
 };
+
+// ===========================================
+// API CLIENT (HTTP to Python Backend)
+// ===========================================
+
+async function api(endpoint, options = {}) {
+    const url = `${BACKEND_URL}${endpoint}`;
+    const config = {
+        headers: {
+            'Content-Type': 'application/json',
+        },
+        ...options,
+    };
+
+    try {
+        const response = await fetch(url, config);
+
+        // Handle rate limiting
+        if (response.status === 429) {
+            const retryAfter = response.headers.get('Retry-After') || '30';
+            throw new Error(`Rate limited. Please wait ${retryAfter} seconds.`);
+        }
+
+        const data = await response.json();
+        return data;
+    } catch (error) {
+        console.error(`API error (${endpoint}):`, error);
+        throw error;
+    }
+}
+
+async function apiGet(endpoint) {
+    return api(endpoint, { method: 'GET' });
+}
+
+async function apiPost(endpoint, body) {
+    return api(endpoint, {
+        method: 'POST',
+        body: JSON.stringify(body),
+    });
+}
 
 // ===========================================
 // UTILITY FUNCTIONS
@@ -128,24 +184,46 @@ function escapeHtml(text) {
 }
 
 // ===========================================
+// THEME MANAGEMENT
+// ===========================================
+
+function initTheme() {
+    const savedTheme = localStorage.getItem('mirai-theme') || 'dark';
+    setTheme(savedTheme);
+}
+
+function setTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('mirai-theme', theme);
+
+    // Update icons
+    if (theme === 'light') {
+        elements.themeIconDark.style.display = 'none';
+        elements.themeIconLight.style.display = 'block';
+    } else {
+        elements.themeIconDark.style.display = 'block';
+        elements.themeIconLight.style.display = 'none';
+    }
+}
+
+function toggleTheme() {
+    const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
+    const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
+    setTheme(newTheme);
+}
+
+// ===========================================
 // OMDB API INTEGRATION
 // ===========================================
 
-/**
- * Extract movie title from filename
- * Removes common patterns like quality tags, year, etc.
- */
 function extractMovieTitle(filename) {
     let title = filename;
-
-    // Remove file extension
     title = title.replace(/\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v)$/i, '');
 
-    // Remove common patterns
     const patterns = [
-        /\[.*?\]/g,           // [anything]
-        /\(.*?\)/g,           // (anything)
-        /\{.*?\}/g,           // {anything}
+        /\[.*?\]/g,
+        /\(.*?\)/g,
+        /\{.*?\}/g,
         /\b(1080p|720p|480p|2160p|4k|uhd|hdr|hdr10|dolby|atmos)\b/gi,
         /\b(bluray|brrip|bdrip|webrip|web-dl|webdl|hdtv|dvdrip|dvdscr)\b/gi,
         /\b(x264|x265|h264|h265|hevc|avc|xvid|divx)\b/gi,
@@ -154,26 +232,22 @@ function extractMovieTitle(filename) {
         /\b(extended|unrated|directors?\.?cut|theatrical|remastered)\b/gi,
         /\b(dual|multi|audio|subs?|subtitles?|english|hindi|tamil|telugu)\b/gi,
         /\b(proper|repack|real|internal)\b/gi,
-        /\b(s\d{1,2}e\d{1,2}|season\s?\d+|episode\s?\d+)\b/gi, // TV show patterns
-        /\b(19|20)\d{2}\b/g,  // Year
-        /[-_.]+/g,            // Separators
-        /\s+/g,               // Multiple spaces
+        /\b(s\d{1,2}e\d{1,2}|season\s?\d+|episode\s?\d+)\b/gi,
+        /\b(19|20)\d{2}\b/g,
+        /[-_.]+/g,
+        /\s+/g,
     ];
 
     for (const pattern of patterns) {
         title = title.replace(pattern, ' ');
     }
 
-    return title.trim().substring(0, 50); // Limit length for API search
+    return title.trim().substring(0, 50);
 }
 
-/**
- * Search OMDB for movie info
- */
 async function searchOMDB(title) {
     if (!title) return null;
 
-    // Check cache first
     const cacheKey = title.toLowerCase();
     if (movieCache.has(cacheKey)) {
         return movieCache.get(cacheKey);
@@ -190,14 +264,12 @@ async function searchOMDB(title) {
             return data;
         }
 
-        // Try search if exact match fails
         const searchResponse = await fetch(
             `${OMDB_BASE_URL}?apikey=${OMDB_API_KEY}&s=${encodeURIComponent(title)}&type=movie`
         );
         const searchData = await searchResponse.json();
 
         if (searchData.Response === 'True' && searchData.Search?.length > 0) {
-            // Get full details of first result
             const firstResult = searchData.Search[0];
             const detailResponse = await fetch(
                 `${OMDB_BASE_URL}?apikey=${OMDB_API_KEY}&i=${firstResult.imdbID}`
@@ -218,14 +290,17 @@ async function searchOMDB(title) {
     }
 }
 
-/**
- * Get poster URL with fallback
- */
-function getPosterUrl(omdbData) {
+function getPosterUrl(omdbData, file = null) {
+    // Priority 1: Telegram's own thumbnail (if available)
+    if (file?.thumb_file_id) {
+        return `${BACKEND_URL}/thumb/${file.message_id}`;
+    }
+
+    // Priority 2: OMDB poster
     if (omdbData?.Poster && omdbData.Poster !== 'N/A') {
         return omdbData.Poster;
     }
-    // Fallback gradient poster
+
     return null;
 }
 
@@ -258,39 +333,24 @@ function showAuthStep(step) {
     }
 }
 
-async function initTdlib() {
-    setLoading(true);
-    try {
-        const result = await invoke('init_tdlib', {
-            apiId: HARDCODED_API_ID,
-            apiHash: HARDCODED_API_HASH
-        });
-        if (result.success) {
-            updateStatus('connecting', 'Connecting...');
-            pollAuthState();
-        } else {
-            showError(result.error || 'Failed to initialize');
-        }
-    } catch (error) {
-        showError(error.toString());
-    }
-    setLoading(false);
-}
-
 async function submitPhoneNumber() {
     const phone = elements.phoneInput.value.trim();
     if (!phone) {
         showError('Please enter your phone number');
         return;
     }
+
     setLoading(true);
     try {
-        const result = await invoke('submit_phone_number', { phone });
-        if (!result.success) {
+        const result = await apiPost('/auth/phone', { phone });
+        if (result.success) {
+            // Poll for state change
+            pollAuthState();
+        } else {
             showError(result.error || 'Failed to send phone number');
         }
     } catch (error) {
-        showError(error.toString());
+        showError(error.message || 'Connection error');
     }
     setLoading(false);
 }
@@ -301,14 +361,26 @@ async function submitAuthCode() {
         showError('Please enter the verification code');
         return;
     }
+
     setLoading(true);
     try {
-        const result = await invoke('submit_auth_code', { code });
-        if (!result.success) {
+        const result = await apiPost('/auth/code', { code });
+        if (result.success) {
+            if (result.data?.needs_password) {
+                // 2FA required
+                if (result.data.hint) {
+                    elements.passwordHint.textContent = `Hint: ${result.data.hint}`;
+                }
+                showAuthStep('password');
+            } else {
+                // Success - check state
+                pollAuthState();
+            }
+        } else {
             showError(result.error || 'Invalid code');
         }
     } catch (error) {
-        showError(error.toString());
+        showError(error.message || 'Connection error');
     }
     setLoading(false);
 }
@@ -319,21 +391,24 @@ async function submitPassword() {
         showError('Please enter your password');
         return;
     }
+
     setLoading(true);
     try {
-        const result = await invoke('submit_password', { password });
-        if (!result.success) {
+        const result = await apiPost('/auth/password', { password });
+        if (result.success) {
+            pollAuthState();
+        } else {
             showError(result.error || 'Invalid password');
         }
     } catch (error) {
-        showError(error.toString());
+        showError(error.message || 'Connection error');
     }
     setLoading(false);
 }
 
 async function logout() {
     try {
-        const result = await invoke('logout');
+        const result = await apiPost('/auth/logout', {});
         if (result.success) {
             mediaFiles = [];
             lastMessageId = 0;
@@ -354,20 +429,22 @@ let pollInterval = null;
 
 async function pollAuthState() {
     if (pollInterval) return;
+
     pollInterval = setInterval(async () => {
         try {
-            const result = await invoke('get_auth_state');
+            const result = await apiGet('/auth/state');
             if (result.success) {
                 handleAuthState(result.data);
             }
         } catch (error) {
             console.error('Poll error:', error);
         }
-    }, 500);
+    }, 2000);  // Poll every 2 seconds instead of 500ms
 }
 
 function handleAuthState(state) {
     console.log('Auth state:', state);
+
     switch (state.type) {
         case 'WaitPhoneNumber':
             showAuthStep('phone');
@@ -387,6 +464,7 @@ function handleAuthState(state) {
             onAuthReady();
             break;
         case 'LoggedOut':
+        case 'Initial':
             clearInterval(pollInterval);
             pollInterval = null;
             elements.mainScreen.style.display = 'none';
@@ -403,16 +481,33 @@ async function onAuthReady() {
     elements.mainScreen.style.display = 'flex';
     elements.logoutBtn.style.display = 'block';
 
-    try {
-        const portResult = await invoke('get_streaming_port');
-        if (portResult.success) {
-            streamingPort = portResult.data;
-        }
-    } catch (error) {
-        console.error('Failed to get streaming port:', error);
-    }
-
     loadMediaFiles();
+    loadUserProfile();
+}
+
+async function loadUserProfile() {
+    try {
+        // Get Basic Info
+        const infoResult = await apiGet('/user/me');
+        if (infoResult.success) {
+            const user = infoResult.data;
+            const displayName = user.first_name + (user.last_name ? ' ' + user.last_name : '');
+            elements.userName.textContent = displayName || user.username || 'User';
+            elements.userProfile.style.display = 'flex';
+
+            // Get Photo if available
+            if (user.has_photo) {
+                const photoUrl = `${BACKEND_URL}/user/photo`;
+                elements.userPhoto.src = photoUrl;
+            } else {
+                // Default avatar or initial
+                elements.userPhoto.src = 'avatar_placeholder.png'; // Need to handle this or just hide img
+                elements.userPhoto.style.display = 'none'; // simplified for now
+            }
+        }
+    } catch (e) {
+        console.error('Failed to load user profile:', e);
+    }
 }
 
 // ===========================================
@@ -426,11 +521,11 @@ async function loadMediaFiles(append = false) {
     isLoading = true;
     elements.loadingMore.style.display = 'flex';
 
+    const BATCH_SIZE = 24; // Load 24 at a time for faster initial load
+
     try {
-        const result = await invoke('get_media_files', {
-            offsetMessageId: append ? lastMessageId : 0,
-            limit: 50
-        });
+        const offsetId = append ? lastMessageId : 0;
+        const result = await apiGet(`/media/list?offset_id=${offsetId}&limit=${BATCH_SIZE}`);
 
         if (result.success) {
             const files = result.data;
@@ -446,7 +541,7 @@ async function loadMediaFiles(append = false) {
                 lastMessageId = files[files.length - 1].message_id;
             }
 
-            if (files.length < 50) {
+            if (files.length < BATCH_SIZE) {
                 hasMoreFiles = false;
             }
 
@@ -472,10 +567,7 @@ async function searchFiles(query) {
     elements.loadingMore.style.display = 'flex';
 
     try {
-        const result = await invoke('search_files', {
-            query: query.trim(),
-            limit: 100
-        });
+        const result = await apiGet(`/media/search?query=${encodeURIComponent(query)}&limit=100`);
 
         if (result.success) {
             mediaFiles = result.data;
@@ -529,16 +621,14 @@ async function renderMovieGrid() {
 
     elements.emptyState.style.display = 'none';
 
-    // Render skeleton cards first for fast initial paint
     elements.movieGrid.innerHTML = sorted.map((file, index) => `
         <div class="movie-card movie-card--skeleton" 
-             data-file-id="${file.file_id}" 
+             data-message-id="${file.message_id}" 
              data-file-name="${escapeHtml(file.file_name)}"
              data-index="${index}">
         </div>
     `).join('');
 
-    // Fetch OMDB data and update cards
     for (let i = 0; i < sorted.length; i++) {
         const file = sorted[i];
         const title = extractMovieTitle(file.file_name);
@@ -546,7 +636,6 @@ async function renderMovieGrid() {
 
         updateMovieCard(file, omdbData, i);
 
-        // Small delay to avoid overwhelming OMDB API
         if (i % 5 === 0) {
             await new Promise(resolve => setTimeout(resolve, 100));
         }
@@ -557,23 +646,28 @@ function updateMovieCard(file, omdbData, index) {
     const card = elements.movieGrid.querySelector(`[data-index="${index}"]`);
     if (!card) return;
 
-    const posterUrl = getPosterUrl(omdbData);
+    // Prioritize Telegram thumbnail, fallback to OMDB
+    const posterUrl = getPosterUrl(omdbData, file);
     const title = omdbData?.Title || extractMovieTitle(file.file_name);
     const year = omdbData?.Year || '';
     const rating = omdbData?.imdbRating || '';
     const duration = omdbData?.Runtime || formatDuration(file.duration);
     const genre = omdbData?.Genre || '';
-    const plot = omdbData?.Plot || '';
 
     card.className = 'movie-card';
     card.innerHTML = `
         ${posterUrl
-            ? `<img class="movie-card__poster" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy">`
-            : `<div class="movie-card__poster" style="background: linear-gradient(135deg, #1a1a1a 0%, #0a0a0a 100%); display: flex; align-items: center; justify-content: center; padding: 20px;">
-                <span style="text-align: center; font-weight: 600; font-size: 14px; color: #fff;">${escapeHtml(title)}</span>
+            ? `<img class="movie-card__poster" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; this.parentElement.classList.add('poster-error');">`
+            : `<div class="movie-card__placeholder">
+                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="48" height="48">
+                   <path d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"/>
+                   <path d="M10 12l4 2.5-4 2.5v-5z"/>
+                 </svg>
+                 <span class="movie-card__placeholder-title">${escapeHtml(title)}</span>
                </div>`
         }
-        <div class="movie-card__overlay">
+        <div class="movie-card__gradient"></div>
+        <div class="movie-card__info">
             <h3 class="movie-card__title">${escapeHtml(title)}</h3>
             <div class="movie-card__meta">
                 ${year ? `<span>${year}</span>` : ''}
@@ -582,22 +676,24 @@ function updateMovieCard(file, omdbData, index) {
             </div>
             ${genre ? `
                 <div class="movie-card__genres">
-                    ${genre.split(',').slice(0, 3).map(g => `<span class="genre-tag">${g.trim()}</span>`).join('')}
+                    ${genre.split(',').slice(0, 2).map(g => `<span class="genre-tag">${g.trim()}</span>`).join('')}
                 </div>
             ` : ''}
-            ${plot && plot !== 'N/A' ? `<p class="movie-card__description">${escapeHtml(plot)}</p>` : ''}
-            <div class="movie-card__actions">
-                <button class="btn btn-watch btn-play-movie" data-file-id="${file.file_id}" data-file-name="${escapeHtml(file.file_name)}">
-                    <svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16">
-                        <path d="M8 5v14l11-7z"/>
-                    </svg>
-                    Watch Now
-                </button>
+        </div>
+        <div class="movie-card__play-overlay">
+            <div class="movie-card__play-icon">
+                <svg viewBox="0 0 24 24" fill="currentColor" width="32" height="32">
+                    <path d="M8 5v14l11-7z"/>
+                </svg>
             </div>
         </div>
     `;
 
-    // Store OMDB data on the element for hover panel
+    // Make entire card clickable
+    card.onclick = () => {
+        openPlayerScreen(file.message_id, file.file_name);
+    };
+
     card.dataset.omdb = JSON.stringify(omdbData || {});
 }
 
@@ -605,30 +701,77 @@ function updateMovieCard(file, omdbData, index) {
 // PLAYER SCREEN
 // ===========================================
 
-async function openPlayerScreen(fileId, fileName) {
-    currentFileId = fileId;
+async function openPlayerScreen(messageId, fileName) {
+    currentMessageId = messageId;
 
-    try {
-        const result = await invoke('get_stream_url', { fileId });
+    // Build streaming URL - direct to Python backend
+    currentStreamUrl = `${BACKEND_URL}/stream/${messageId}`;
 
-        if (result.success) {
-            currentStreamUrl = result.data;
-            elements.playerTitle.textContent = fileName;
-            elements.videoPlayer.src = currentStreamUrl;
+    elements.playerTitle.textContent = fileName;
+    elements.videoPlayer.src = currentStreamUrl;
 
-            // Hide main, show player
-            elements.mainScreen.style.display = 'none';
-            elements.playerScreen.style.display = 'flex';
+    // Hide main, show player
+    elements.mainScreen.style.display = 'none';
+    elements.playerScreen.style.display = 'flex';
 
-            // Auto play
-            elements.videoPlayer.play().catch(() => { });
+    // Setup audio track detection
+    setupAudioTrackDetection();
+
+    // Auto play
+    elements.videoPlayer.play().catch(() => { });
+}
+
+function setupAudioTrackDetection() {
+    const video = elements.videoPlayer;
+    const audioTrackContainer = document.getElementById('audio-track-container');
+    const audioTrackSelect = document.getElementById('audio-track-select');
+    const playerTip = document.getElementById('player-tip');
+
+    // Reset
+    audioTrackContainer.style.display = 'none';
+    audioTrackSelect.innerHTML = '<option value="0">Default</option>';
+    if (playerTip) playerTip.style.display = 'none';
+
+    // Listen for loadedmetadata to detect audio tracks
+    video.addEventListener('loadedmetadata', function onMetadata() {
+        video.removeEventListener('loadedmetadata', onMetadata);
+
+        // Check if audioTracks API is supported
+        if (video.audioTracks && video.audioTracks.length > 0) {
+            console.log(`Found ${video.audioTracks.length} audio tracks`);
+
+            if (video.audioTracks.length > 1) {
+                // Multiple audio tracks available
+                audioTrackSelect.innerHTML = '';
+
+                for (let i = 0; i < video.audioTracks.length; i++) {
+                    const track = video.audioTracks[i];
+                    const option = document.createElement('option');
+                    option.value = i;
+                    option.textContent = track.label || track.language || `Track ${i + 1}`;
+                    if (track.enabled) {
+                        option.selected = true;
+                    }
+                    audioTrackSelect.appendChild(option);
+                }
+
+                audioTrackContainer.style.display = 'flex';
+
+                // Handle track switching
+                audioTrackSelect.onchange = function () {
+                    const selectedIndex = parseInt(this.value);
+                    for (let i = 0; i < video.audioTracks.length; i++) {
+                        video.audioTracks[i].enabled = (i === selectedIndex);
+                    }
+                    console.log(`Switched to audio track ${selectedIndex}`);
+                };
+            }
         } else {
-            alert('Failed to get stream URL: ' + result.error);
+            // audioTracks API not supported or single track
+            console.log('audioTracks API not available or single track');
+            if (playerTip) playerTip.style.display = 'block';
         }
-    } catch (error) {
-        console.error('Player error:', error);
-        alert('Failed to open player');
-    }
+    });
 }
 
 function closePlayerScreen() {
@@ -636,35 +779,55 @@ function closePlayerScreen() {
     elements.videoPlayer.src = '';
     elements.playerScreen.style.display = 'none';
     elements.mainScreen.style.display = 'flex';
-    currentFileId = null;
+    currentMessageId = null;
     currentStreamUrl = null;
+
+    // Hide audio track selector
+    const audioTrackContainer = document.getElementById('audio-track-container');
+    if (audioTrackContainer) audioTrackContainer.style.display = 'none';
+    const playerTip = document.getElementById('player-tip');
+    if (playerTip) playerTip.style.display = 'none';
 }
 
 async function openInVlc() {
-    if (!currentFileId) return;
+    if (!currentStreamUrl) return;
     elements.videoPlayer.pause();
+
     try {
-        const result = await invoke('open_in_vlc', { fileId: currentFileId });
-        if (!result.success) {
-            alert('Failed to open VLC: ' + result.error);
+        if (window.__TAURI__) {
+            const { invoke } = window.__TAURI__.core;
+            await invoke('open_in_player', { player: 'vlc', url: currentStreamUrl });
+            console.log('Opened in VLC');
+        } else {
+            await navigator.clipboard.writeText(currentStreamUrl);
+            alert(`Stream URL copied to clipboard!\n\nOpen VLC and use:\nMedia → Open Network Stream\n\nURL: ${currentStreamUrl}`);
         }
     } catch (error) {
         console.error('VLC error:', error);
-        alert('Failed to open VLC. Make sure VLC is installed.');
+        // Fallback: copy URL
+        await navigator.clipboard.writeText(currentStreamUrl);
+        alert(`Could not open VLC directly. URL copied to clipboard:\n${currentStreamUrl}`);
     }
 }
 
 async function openInMpv() {
-    if (!currentFileId) return;
+    if (!currentStreamUrl) return;
     elements.videoPlayer.pause();
+
     try {
-        const result = await invoke('open_in_mpv', { fileId: currentFileId });
-        if (!result.success) {
-            alert('Failed to open mpv: ' + result.error);
+        if (window.__TAURI__) {
+            const { invoke } = window.__TAURI__.core;
+            await invoke('open_in_player', { player: 'mpv', url: currentStreamUrl });
+            console.log('Opened in mpv');
+        } else {
+            await navigator.clipboard.writeText(currentStreamUrl);
+            alert(`Stream URL copied to clipboard!\n\nRun in terminal:\nmpv "${currentStreamUrl}"`);
         }
     } catch (error) {
         console.error('mpv error:', error);
-        alert('Failed to open mpv. Make sure mpv is installed.');
+        // Fallback: copy URL
+        await navigator.clipboard.writeText(currentStreamUrl);
+        alert(`Could not open mpv directly. URL copied to clipboard:\n${currentStreamUrl}`);
     }
 }
 
@@ -679,8 +842,6 @@ function copyStreamUrl() {
         }, 2000);
     });
 }
-
-
 
 // ===========================================
 // EVENT LISTENERS
@@ -719,14 +880,13 @@ function setupEventListeners() {
         renderMovieGrid();
     });
 
-    // Movie grid click handling (event delegation)
+    // Movie grid click handling
     elements.movieGrid.addEventListener('click', (e) => {
-        // Handle Card Click - Direct Play
         const card = e.target.closest('.movie-card');
         if (card && !card.classList.contains('movie-card--skeleton')) {
-            const fileId = parseInt(card.dataset.fileId);
+            const messageId = parseInt(card.dataset.messageId);
             const fileName = card.dataset.fileName;
-            openPlayerScreen(fileId, fileName);
+            openPlayerScreen(messageId, fileName);
         }
     });
 
@@ -752,6 +912,9 @@ function setupEventListeners() {
             }
         }
     });
+
+    // Theme toggle
+    elements.themeToggle?.addEventListener('click', toggleTheme);
 }
 
 // ===========================================
@@ -759,27 +922,40 @@ function setupEventListeners() {
 // ===========================================
 
 async function init() {
+    // Initialize theme first (before any content renders)
+    initTheme();
+
     setupEventListeners();
 
+    // Check if backend is running
     try {
-        const result = await invoke('get_auth_state');
+        const health = await apiGet('/health');
+        console.log('Backend status:', health);
+    } catch (error) {
+        console.error('Backend not running:', error);
+        showError('Backend not running. Please ensure the Python server is started.');
+        updateStatus('offline', 'Backend Offline');
+        return;
+    }
+
+    // Check auth state
+    try {
+        const result = await apiGet('/auth/state');
 
         if (result.success) {
-            if (result.data.type === 'Initial' || result.data.type === 'LoggedOut') {
-                console.log('Auto-initializing TDLib...');
-                initTdlib();
+            if (result.data.type === 'Ready') {
+                onAuthReady();
+            } else if (result.data.type === 'Initial' || result.data.type === 'LoggedOut') {
+                showAuthStep('phone');
             } else {
                 handleAuthState(result.data);
-                if (result.data.type === 'Ready') {
-                    onAuthReady();
-                }
             }
         } else {
-            initTdlib();
+            showAuthStep('phone');
         }
     } catch (error) {
-        console.log('App not initialized, starting flow...');
-        initTdlib();
+        console.log('Auth check error:', error);
+        showAuthStep('phone');
     }
 }
 
