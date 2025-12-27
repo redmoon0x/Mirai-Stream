@@ -1,0 +1,46 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Dependencies
+node_modules
+
+# Build outputs
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Tauri
+src-tauri/target/
+src-tauri/gen/schemas
+src-tauri/teledrive_data/
+src-tauri/teledrive_files/
+src-tauri/build_output.txt
+
+# Misc
+*.bak
+*.tmp
+Thumbs.db
+
+# Temporary icon generation files
+icon-square.png
+create-icon.cjs
+teledrive_data
+teledrive_files
