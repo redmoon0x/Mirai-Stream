@@ -1,106 +1,89 @@
 //! TeleDrive - Tauri Desktop App
 //! 
-//! Minimal Tauri wrapper that:
-//! 1. Spawns Python backend on startup
-//! 2. Opens WebView
-//! 3. Shuts down Python on exit
+//! Rust Backend Integration
+//! - Handles Telegram Auth & Listing via Tauri Commands
+//! - Handles Streaming via Axum HTTP Server (localhost:8765)
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(target_os = "macos")]
+#[macro_use]
+extern crate objc;
 
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
+use tauri::{State, Manager};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
-/// Global handle to Python process
-static PYTHON_PROCESS: Mutex<Option<Child>> = Mutex::new(None);
+mod telegram;
+mod server;
 
-/// Get the backend directory path
-fn get_backend_dir() -> PathBuf {
-    // In development, backend is relative to the project root
-    // Try to find it by checking various locations
-    
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    
-    let locations = [
-        cwd.join("backend"),
-        cwd.join("..").join("backend"),
-        PathBuf::from("D:\\teledrive\\backend"),  // Hardcoded fallback for dev
-    ];
-    
-    for loc in &locations {
-        let main_py = loc.join("main.py");
-        if main_py.exists() {
-            println!("Found backend at: {:?}", loc);
-            return loc.canonicalize().unwrap_or_else(|_| loc.clone());
+use telegram::{TelegramClient, AuthState, MediaFile};
+
+// ============================================================================
+// Tauri Commands - Bridge Frontend to Rust Client
+// ============================================================================
+
+#[tauri::command]
+async fn check_auth_state(client: State<'_, TelegramClient>) -> Result<AuthState, String> {
+    if client.is_authorized().await {
+        Ok(AuthState { success: true, step: "ready".to_string(), error: None })
+    } else {
+        Ok(AuthState { success: false, step: "initial".to_string(), error: None })
+    }
+}
+
+/// Wait until the Telegram client is initialized (with timeout)
+#[tauri::command]
+async fn wait_for_client_ready(client: State<'_, TelegramClient>) -> Result<bool, String> {
+    // Wait up to 10 seconds for client to be ready
+    for _ in 0..100 {
+        if client.is_initialized().await {
+            return Ok(true);
         }
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
     }
-    
-    // Default fallback
-    println!("Backend not found in any location, using default");
-    cwd.join("backend")
+    Ok(false) // Timeout
 }
 
-/// Start the Python backend server
-fn start_python_backend() -> Result<Child, String> {
-    let backend_dir = get_backend_dir();
-    let main_py = backend_dir.join("main.py");
-    
-    println!("Starting Python backend from: {:?}", main_py);
-    
-    if !main_py.exists() {
-        return Err(format!("Backend not found at {:?}", main_py));
-    }
-    
-    // Try different Python commands
-    let python_commands = ["python", "python3", "py", "python.exe"];
-    
-    #[cfg(target_os = "windows")]
-    use std::os::windows::process::CommandExt;
-
-    for py_cmd in &python_commands {
-        println!("Trying Python command: {}", py_cmd);
-        let mut command = Command::new(py_cmd);
-        
-        command.arg(&main_py)
-            .current_dir(&backend_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(target_os = "windows")]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-
-        let result = command.spawn();
-        
-        if let Ok(child) = result {
-            println!("Python backend started with PID: {} using {}", child.id(), py_cmd);
-            return Ok(child);
-        }
-    }
-    
-    Err("Failed to start Python backend. Make sure Python is installed and in PATH.".to_string())
+#[tauri::command]
+async fn send_phone(client: State<'_, TelegramClient>, phone: String) -> Result<AuthState, String> {
+    client.send_code(phone).await
 }
 
-/// Stop the Python backend
-fn stop_python_backend() {
-    let mut process = PYTHON_PROCESS.lock().unwrap();
-    if let Some(ref mut child) = *process {
-        println!("Stopping Python backend (PID: {})", child.id());
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    *process = None;
+#[tauri::command]
+async fn send_code(client: State<'_, TelegramClient>, code: String) -> Result<AuthState, String> {
+    client.sign_in(code).await
 }
 
-/// Check if backend is healthy
+#[tauri::command]
+async fn send_password(client: State<'_, TelegramClient>, password: String) -> Result<AuthState, String> {
+    client.check_password(password).await
+}
+
+#[tauri::command]
+async fn get_user_me(client: State<'_, TelegramClient>) -> Result<serde_json::Value, String> {
+    match client.get_me().await {
+        Ok(username) => Ok(serde_json::json!({ "username": username })),
+        Err(e) => Err(e),
+    }
+}
+
+#[tauri::command]
+async fn list_media(client: State<'_, TelegramClient>, offset_id: i32, limit: i32) -> Result<Vec<MediaFile>, String> {
+    // Cast limit carefully
+    let limit = if limit < 0 { 50 } else { limit as usize };
+    client.list_media(limit, offset_id).await
+}
+
+#[tauri::command]
+async fn search_media(client: State<'_, TelegramClient>, query: String, limit: i32) -> Result<Vec<MediaFile>, String> {
+    let limit = if limit < 0 { 50 } else { limit as usize };
+    client.search_media(query, limit).await
+}
+
 #[tauri::command]
 async fn check_backend_health() -> Result<bool, String> {
+    // Simple check if Axum is running
     let client = reqwest::Client::new();
-    match client.get("http://127.0.0.1:8765/health")
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await 
-    {
+    match client.get("http://127.0.0.1:8765/health").send().await {
         Ok(resp) => Ok(resp.status().is_success()),
         Err(_) => Ok(false),
     }
@@ -109,6 +92,7 @@ async fn check_backend_health() -> Result<bool, String> {
 /// Open URL in external player
 #[tauri::command]
 async fn open_in_player(player: String, url: String) -> Result<(), String> {
+    use std::process::Command;
     let result = match player.as_str() {
         "vlc" => {
             #[cfg(target_os = "windows")]
@@ -130,41 +114,56 @@ async fn open_in_player(player: String, url: String) -> Result<(), String> {
     }
 }
 
+// ============================================================================
+// Main Entry Point
+// ============================================================================
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Set up panic hook
-    std::panic::set_hook(Box::new(|panic_info| {
-        eprintln!("=== PANIC ===\n{}", panic_info);
-    }));
+    // Create the shared client
+    let telegram_client = TelegramClient::new();
+    let client_for_server = telegram_client.clone();
+    let client_for_init = telegram_client.clone();
 
-    println!("Starting Mirai Stream...");
-
-    // Start Python backend
-    match start_python_backend() {
-        Ok(child) => {
-            *PYTHON_PROCESS.lock().unwrap() = Some(child);
-            // Give backend time to start
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-        }
-        Err(e) => {
-            eprintln!("Warning: {}", e);
-            // Continue anyway - user might start backend manually
-        }
-    }
+    println!("Starting Mirai Stream (Rust Backend)...");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
-        .invoke_handler(tauri::generate_handler![
-            check_backend_health,
-            open_in_player,
-        ])
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                println!("Window closing, stopping backend...");
-                stop_python_backend();
-            }
+        .manage(telegram_client) // Register state
+        .setup(move |_app| {
+            // Clone for async tasks
+            let client_init = client_for_init.clone();
+            let client_server = client_for_server.clone();
+            
+            // Initialize Telegram Client and start server in a single spawn
+            // This ensures client is ready before server starts accepting requests
+            tauri::async_runtime::spawn(async move {
+                // 1. Initialize Telegram Client first
+                if let Err(e) = client_init.init().await {
+                    eprintln!("Failed to init Telegram client: {}", e);
+                } else {
+                    println!("Telegram client initialized successfully");
+                }
+                
+                // 2. Start Axum Server after client is ready
+                server::start_server(client_server).await;
+            });
+
+            Ok(())
         })
+        .invoke_handler(tauri::generate_handler![
+            check_auth_state,
+            wait_for_client_ready,
+            send_phone,
+            send_code,
+            send_password,
+            get_user_me,
+            list_media,
+            search_media,
+            check_backend_health,
+            open_in_player
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Mirai Stream");
 }

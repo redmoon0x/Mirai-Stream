@@ -28,6 +28,27 @@ serde_json = "1"
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 
+# Telegram (Grammers)
+grammers-client = "0.7.0"
+grammers-tl-types = "0.7.0"
+grammers-session = "0.7.0"
+
+# Web Server (Axum)
+axum = { version = "0.7" }
+tower-http = { version = "0.5", features = ["cors", "trace", "fs", "limit"] }
+tower = { version = "0.4", features = ["util"] }
+
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Utils
+lazy_static = "1.4"
+dotenv = "0.15"  # To load API_ID/HASH from .env if we use it, or just for dev
+regex = "1"
+
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
