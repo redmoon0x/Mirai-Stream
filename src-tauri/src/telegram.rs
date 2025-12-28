@@ -42,6 +42,44 @@ pub struct MediaFile {
     pub has_thumb: bool,  // Indicates if Telegram thumbnail is available
 }
 
+// Watch progress marker for identifying the data message in Saved Messages
+const WATCH_DATA_MARKER: &str = "MIRAI_WATCH_DATA::";
+
+/// Watch progress data stored in Telegram Saved Messages
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct WatchProgressData {
+    pub version: i32,
+    pub items: std::collections::HashMap<String, WatchProgressItem>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct WatchProgressItem {
+    pub position: f64,        // Playback position in seconds
+    pub duration: f64,        // Total duration in seconds
+    pub file_name: String,    // Movie filename
+    pub last_watched: i64,    // Unix timestamp
+}
+
+// Sources marker for identifying the sources config message in Saved Messages
+const SOURCES_MARKER: &str = "MIRAI_SOURCES::";
+
+/// Media source (chat/channel/group to fetch movies from)
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct MediaSource {
+    pub id: String,           // Chat ID ("me" for saved messages, or numeric ID)
+    pub source_type: String,  // "saved", "channel", "group", "user"
+    pub name: String,         // Display name
+    pub is_default: bool,     // Whether this is the default source
+}
+
+/// Sources configuration stored in Telegram
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct SourcesConfig {
+    pub version: i32,
+    pub sources: Vec<MediaSource>,
+    pub active_source_id: String,
+}
+
 impl TelegramClient {
     pub fn new() -> Self {
         Self {
@@ -434,5 +472,291 @@ impl TelegramClient {
             }
             _ => Err("Not a document".to_string()),
         }
+    }
+
+    /// Get watch progress data from Telegram Saved Messages
+    /// Searches for a message starting with MIRAI_WATCH_DATA:: marker
+    pub async fn get_watch_progress(&self) -> Result<WatchProgressData, String> {
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let me = client.get_me().await.map_err(|e| e.to_string())?;
+
+        // Search for the watch data message using the marker
+        let mut messages = client.search_messages(me).query(WATCH_DATA_MARKER).limit(1);
+
+        while let Some(msg) = messages.next().await.map_err(|e| e.to_string())? {
+            if let Some(text) = msg.text().strip_prefix(WATCH_DATA_MARKER) {
+                match serde_json::from_str::<WatchProgressData>(text) {
+                    Ok(data) => {
+                        info!("Loaded watch progress: {} items", data.items.len());
+                        return Ok(data);
+                    }
+                    Err(e) => {
+                        warn!("Failed to parse watch progress: {}", e);
+                    }
+                }
+            }
+        }
+
+        // Return empty data if no progress found
+        Ok(WatchProgressData {
+            version: 1,
+            items: std::collections::HashMap::new(),
+        })
+    }
+
+    /// Save watch progress data to Telegram Saved Messages
+    /// Creates a new message or edits existing one
+    pub async fn save_watch_progress(&self, data: String) -> Result<bool, String> {
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let me = client.get_me().await.map_err(|e| e.to_string())?;
+
+        // First, try to find existing watch data message
+        let mut existing_msg_id: Option<i32> = None;
+        let mut messages = client.search_messages(&me).query(WATCH_DATA_MARKER).limit(1);
+
+        while let Some(msg) = messages.next().await.map_err(|e| e.to_string())? {
+            if msg.text().starts_with(WATCH_DATA_MARKER) {
+                existing_msg_id = Some(msg.id());
+                break;
+            }
+        }
+
+        let full_message = format!("{}{}", WATCH_DATA_MARKER, data);
+
+        if let Some(msg_id) = existing_msg_id {
+            // Edit existing message
+            info!("Editing existing watch progress message (id: {})", msg_id);
+            
+            // Get the message to edit
+            let msgs = client.get_messages_by_id(&me, &[msg_id]).await.map_err(|e| e.to_string())?;
+            if let Some(Some(msg)) = msgs.first() {
+                msg.edit(full_message).await.map_err(|e| {
+                    error!("Failed to edit watch progress: {}", e);
+                    e.to_string()
+                })?;
+                info!("Watch progress updated successfully");
+                return Ok(true);
+            }
+        }
+
+        // Send new message if no existing one
+        info!("Creating new watch progress message");
+        client.send_message(&me, full_message).await.map_err(|e| {
+            error!("Failed to save watch progress: {}", e);
+            e.to_string()
+        })?;
+        
+        info!("Watch progress saved successfully");
+        Ok(true)
+    }
+
+    /// Get sources configuration from Telegram Saved Messages
+    pub async fn get_sources(&self) -> Result<SourcesConfig, String> {
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let me = client.get_me().await.map_err(|e| e.to_string())?;
+
+        // Search for the sources config message
+        let mut messages = client.search_messages(me).query(SOURCES_MARKER).limit(1);
+
+        while let Some(msg) = messages.next().await.map_err(|e| e.to_string())? {
+            if let Some(text) = msg.text().strip_prefix(SOURCES_MARKER) {
+                match serde_json::from_str::<SourcesConfig>(text) {
+                    Ok(config) => {
+                        info!("Loaded sources config: {} sources", config.sources.len());
+                        return Ok(config);
+                    }
+                    Err(e) => {
+                        warn!("Failed to parse sources config: {}", e);
+                    }
+                }
+            }
+        }
+
+        // Return default config with just Saved Messages
+        Ok(SourcesConfig {
+            version: 1,
+            sources: vec![MediaSource {
+                id: "me".to_string(),
+                source_type: "saved".to_string(),
+                name: "Saved Messages".to_string(),
+                is_default: true,
+            }],
+            active_source_id: "me".to_string(),
+        })
+    }
+
+    /// Save sources configuration to Telegram Saved Messages
+    pub async fn save_sources(&self, data: String) -> Result<bool, String> {
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let me = client.get_me().await.map_err(|e| e.to_string())?;
+
+        // Find existing sources message
+        let mut existing_msg_id: Option<i32> = None;
+        let mut messages = client.search_messages(&me).query(SOURCES_MARKER).limit(1);
+
+        while let Some(msg) = messages.next().await.map_err(|e| e.to_string())? {
+            if msg.text().starts_with(SOURCES_MARKER) {
+                existing_msg_id = Some(msg.id());
+                break;
+            }
+        }
+
+        let full_message = format!("{}{}", SOURCES_MARKER, data);
+
+        if let Some(msg_id) = existing_msg_id {
+            info!("Editing existing sources config (id: {})", msg_id);
+            let msgs = client.get_messages_by_id(&me, &[msg_id]).await.map_err(|e| e.to_string())?;
+            if let Some(Some(msg)) = msgs.first() {
+                msg.edit(full_message).await.map_err(|e| e.to_string())?;
+                info!("Sources config updated");
+                return Ok(true);
+            }
+        }
+
+        // Send new message
+        info!("Creating new sources config message");
+        client.send_message(&me, full_message).await.map_err(|e| e.to_string())?;
+        info!("Sources config saved");
+        Ok(true)
+    }
+
+    /// List media from a specific source (chat/channel/group)
+    pub async fn list_media_from_source(&self, source_id: String, limit: usize, offset_id: i32) -> Result<Vec<MediaFile>, String> {
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+
+        // Get the chat to fetch from
+        let chat = if source_id == "me" {
+            // Saved Messages (self)
+            grammers_client::types::Chat::User(client.get_me().await.map_err(|e| e.to_string())?)
+        } else {
+            // Parse as channel/group ID
+            let chat_id: i64 = source_id.parse().map_err(|_| "Invalid source ID")?;
+            
+            // Find chat by ID in dialogs
+            let mut found_chat: Option<grammers_client::types::Chat> = None;
+            let mut dialogs = client.iter_dialogs();
+            
+            while let Some(dialog) = dialogs.next().await.map_err(|e| e.to_string())? {
+                let dialog_chat = dialog.chat();
+                let dialog_id = match &dialog_chat {
+                    grammers_client::types::Chat::User(u) => u.id(),
+                    grammers_client::types::Chat::Group(g) => g.id(),
+                    grammers_client::types::Chat::Channel(c) => c.id(),
+                };
+                
+                if dialog_id == chat_id {
+                    found_chat = Some(dialog_chat.clone());
+                    break;
+                }
+            }
+            
+            found_chat.ok_or_else(|| format!("Could not find chat with ID {}", chat_id))?
+        };
+
+        let mut files = Vec::new();
+        let mut messages = client.iter_messages(&chat).limit(limit);
+        
+        if offset_id > 0 {
+            messages = messages.offset_id(offset_id);
+        }
+
+        while let Some(msg) = messages.next().await.map_err(|e| e.to_string())? {
+            if let Some(media) = msg.media() {
+                match media {
+                    grammers_client::types::Media::Document(doc) => {
+                        if doc.mime_type().map(|m| m.starts_with("video") || m.starts_with("audio")).unwrap_or(false) {
+                            let has_thumb = !doc.thumbs().is_empty();
+                            
+                            files.push(MediaFile {
+                                message_id: msg.id(),
+                                file_name: doc.name().to_string(),
+                                size: doc.size() as i64,
+                                mime_type: doc.mime_type().unwrap_or("application/octet-stream").to_string(),
+                                duration: None,
+                                has_thumb,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        info!("Listed {} media files from source {}", files.len(), source_id);
+        Ok(files)
+    }
+
+    /// Search for a chat by username or title to add as source
+    pub async fn search_chats(&self, query: String) -> Result<Vec<MediaSource>, String> {
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+
+        let mut results = Vec::new();
+
+        // Try to resolve as username first
+        if let Ok(Some(chat)) = client.resolve_username(&query).await {
+            let (id, source_type, name) = match &chat {
+                grammers_client::types::Chat::User(u) => {
+                    (u.id().to_string(), "user".to_string(), 
+                     u.first_name().to_string())
+                }
+                grammers_client::types::Chat::Group(g) => {
+                    (g.id().to_string(), "group".to_string(), g.title().to_string())
+                }
+                grammers_client::types::Chat::Channel(c) => {
+                    (c.id().to_string(), "channel".to_string(), c.title().to_string())
+                }
+            };
+            
+            results.push(MediaSource {
+                id,
+                source_type,
+                name,
+                is_default: false,
+            });
+        }
+
+        // Also search in dialogs
+        let mut dialogs = client.iter_dialogs();
+        let mut count = 0;
+        while let Some(dialog) = dialogs.next().await.map_err(|e| e.to_string())? {
+            let chat = dialog.chat();
+            let title = match &chat {
+                grammers_client::types::Chat::User(u) => u.first_name().to_string(),
+                grammers_client::types::Chat::Group(g) => g.title().to_string(),
+                grammers_client::types::Chat::Channel(c) => c.title().to_string(),
+            };
+
+            if title.to_lowercase().contains(&query.to_lowercase()) {
+                let (id, source_type) = match &chat {
+                    grammers_client::types::Chat::User(u) => (u.id().to_string(), "user".to_string()),
+                    grammers_client::types::Chat::Group(g) => (g.id().to_string(), "group".to_string()),
+                    grammers_client::types::Chat::Channel(c) => (c.id().to_string(), "channel".to_string()),
+                };
+
+                // Avoid duplicates
+                if !results.iter().any(|r| r.id == id) {
+                    results.push(MediaSource {
+                        id,
+                        source_type,
+                        name: title,
+                        is_default: false,
+                    });
+                }
+            }
+
+            count += 1;
+            if count > 100 || results.len() >= 10 {
+                break;
+            }
+        }
+
+        info!("Found {} chats matching '{}'", results.len(), query);
+        Ok(results)
     }
 }

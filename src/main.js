@@ -9,8 +9,6 @@
 // ===========================================
 
 const BACKEND_URL = 'http://127.0.0.1:8765';
-const OMDB_API_KEY = 'e0fcddee';
-const OMDB_BASE_URL = 'https://www.omdbapi.com/';
 
 // ===========================================
 // STATE
@@ -24,6 +22,17 @@ let hasMoreFiles = true;
 let currentSort = 'date-desc';
 let currentMessageId = null;
 let currentStreamUrl = null;
+
+// Watch Progress State
+let watchProgress = { version: 1, items: {} };
+let progressSaveTimer = null;
+let currentFileName = null;  // Track current playing file name
+
+// Source Management State
+let sourcesConfig = { version: 1, sources: [], active_source_id: 'me' };
+let activeSourceId = 'me';
+let heroRotationInterval = null;
+const HERO_ROTATION_DELAY = 8000;
 
 // ===========================================
 // DOM ELEMENTS
@@ -66,6 +75,18 @@ const elements = {
     loadingMore: document.getElementById('loading-more'),
     emptyState: document.getElementById('empty-state'),
 
+    // Continue Watching
+    continueWatchingSection: document.getElementById('continue-watching-section'),
+    continueWatchingRow: document.getElementById('continue-watching-row'),
+
+    // Home Sections
+    latestReleasesRow: document.getElementById('latest-releases-row'),
+    topRatedSection: document.getElementById('top-rated-section'),
+    topRatedRow: document.getElementById('top-rated-row'),
+    actionSection: document.getElementById('action-movies-section'),
+    actionRow: document.getElementById('action-movies-row'),
+    allMoviesSection: document.getElementById('all-movies-section'),
+
     // Player screen
     playerTitle: document.getElementById('player-title'),
     playerBack: document.getElementById('player-back'),
@@ -83,6 +104,31 @@ const elements = {
     userProfile: document.getElementById('user-profile'),
     userPhoto: document.getElementById('user-photo'),
     userName: document.getElementById('user-name'),
+
+    // Sidebar
+    sidebarItems: document.querySelectorAll('.sidebar-item[data-view]'),
+    addSourceBtn: document.getElementById('add-source-btn'),
+
+    // Hero Banner
+    heroBanner: document.getElementById('hero-banner'),
+    heroBackdrop: document.getElementById('hero-backdrop'),
+    heroTitle: document.getElementById('hero-title'),
+    heroMeta: document.getElementById('hero-meta'),
+    heroDescription: document.getElementById('hero-description'),
+    heroGenres: document.getElementById('hero-genres'),
+    heroPlayBtn: document.getElementById('hero-play-btn'),
+    heroThumbnails: document.getElementById('hero-thumbnails'),
+
+    // Views
+    searchView: document.getElementById('search-view'),
+    allMoviesSection: document.getElementById('all-movies-section'),
+
+    // Add Source Modal
+    addSourceModal: document.getElementById('add-source-modal'),
+    closeSourceModal: document.getElementById('close-source-modal'),
+    sourceSearchInput: document.getElementById('source-search-input'),
+    sourceSearchResults: document.getElementById('source-search-results'),
+    currentSourcesList: document.getElementById('current-sources-list'),
 };
 
 // ===========================================
@@ -179,111 +225,598 @@ function toggleTheme() {
 }
 
 // ===========================================
-// OMDB API INTEGRATION
+// WATCH PROGRESS MANAGEMENT
 // ===========================================
 
-function extractMovieTitle(filename) {
-    let title = filename;
-
-    // Remove file extension
-    title = title.replace(/\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts)$/i, '');
-
-    // Extract year if present (useful for OMDB search)
-    const yearMatch = title.match(/\b(19|20)\d{2}\b/);
-    const year = yearMatch ? yearMatch[0] : null;
-
-    // Common patterns to remove
-    const patterns = [
-        /\[.*?\]/g,                    // [anything in brackets]
-        /\(.*?\)/g,                    // (anything in parens) - but save year first
-        /\{.*?\}/g,                    // {anything in braces}
-        /\b(1080p|720p|480p|2160p|4k|uhd|hdr|hdr10|dolby|atmos|10bit|8bit)\b/gi,
-        /\b(bluray|blu-ray|brrip|bdrip|webrip|web-dl|webdl|hdtv|dvdrip|dvdscr|hdrip|hdcam|cam|ts|tc)\b/gi,
-        /\b(x264|x265|h264|h265|hevc|avc|xvid|divx|avc1)\b/gi,
-        /\b(aac|ac3|dts|dts-hd|flac|mp3|eac3|truehd|atmos|5\.1|7\.1|2\.0)\b/gi,
-        /\b(yts|yify|rarbg|ettv|eztv|sparks|geckos|amzn|nf|hulu|dsnp|atvp|pcok|hmax|max)\b/gi,
-        /\b(extended|unrated|directors?\.?cut|theatrical|remastered|criterion|imax)\b/gi,
-        /\b(dual|multi|audio|subs?|subtitles?|english|hindi|tamil|telugu|korean|japanese|chinese|spanish|french|german|hin|eng|kor|jpn)\b/gi,
-        /\b(proper|repack|real|internal|readnfo|rerip)\b/gi,
-        /\b(s\d{1,2}e\d{1,2}|season\s?\d+|episode\s?\d+|complete|mini-?series)\b/gi,
-        /\bpart\s?\d+\b/gi,
-        /\b(19|20)\d{2}\b/g,           // Remove year from title (we saved it)
-        /www\.[^\s]+/gi,               // Remove website URLs
-        /[-_.@#]+/g,                   // Replace separators with space
-        /\s+/g,                        // Normalize whitespace
-    ];
-
-    for (const pattern of patterns) {
-        title = title.replace(pattern, ' ');
+/**
+ * Load watch progress from Telegram Saved Messages
+ */
+async function loadWatchProgress() {
+    try {
+        const data = await invoke('get_watch_progress');
+        if (data && data.items) {
+            watchProgress = data;
+            console.log(`Loaded watch progress: ${Object.keys(data.items).length} items`);
+        }
+    } catch (error) {
+        console.error('Failed to load watch progress:', error);
     }
-
-    title = title.trim();
-
-    // If title is very short, might have over-cleaned, use first 3 words of original
-    if (title.length < 3 && filename.length > 10) {
-        title = filename.split(/[-_.]/)[0].trim();
-    }
-
-    return title.substring(0, 60);
 }
 
-async function searchOMDB(title) {
-    if (!title) return null;
+/**
+ * Save watch progress to Telegram Saved Messages
+ */
+async function saveWatchProgress() {
+    try {
+        const dataJson = JSON.stringify(watchProgress);
+        await invoke('save_watch_progress', { data: dataJson });
+        console.log('Watch progress saved to Telegram');
+    } catch (error) {
+        console.error('Failed to save watch progress:', error);
+    }
+}
 
-    const cacheKey = title.toLowerCase();
-    if (movieCache.has(cacheKey)) {
-        return movieCache.get(cacheKey);
+/**
+ * Update progress for a specific video
+ */
+function updateVideoProgress(messageId, position, duration, fileName) {
+    if (!messageId || !duration || duration <= 0) return;
+
+    // Only save if watched more than 10 seconds and less than 95% complete
+    const percentComplete = (position / duration) * 100;
+    if (position < 10) return;
+
+    // If 95%+ complete, remove from continue watching (finished)
+    if (percentComplete >= 95) {
+        delete watchProgress.items[String(messageId)];
+    } else {
+        watchProgress.items[String(messageId)] = {
+            position: position,
+            duration: duration,
+            file_name: fileName || '',
+            last_watched: Math.floor(Date.now() / 1000)
+        };
+    }
+}
+
+/**
+ * Get saved position for a video (for resume)
+ */
+function getSavedPosition(messageId) {
+    const item = watchProgress.items[String(messageId)];
+    return item ? item.position : 0;
+}
+
+/**
+ * Start tracking playback progress
+ */
+function startProgressTracking() {
+    const video = elements.videoPlayer;
+
+    // Track progress on timeupdate (in-memory only)
+    video.addEventListener('timeupdate', onTimeUpdate);
+
+    // Save on pause
+    video.addEventListener('pause', onVideoPause);
+}
+
+/**
+ * Stop tracking playback progress
+ */
+function stopProgressTracking() {
+    const video = elements.videoPlayer;
+    video.removeEventListener('timeupdate', onTimeUpdate);
+    video.removeEventListener('pause', onVideoPause);
+}
+
+function onTimeUpdate() {
+    // Update progress in memory (lightweight, no save yet)
+    const video = elements.videoPlayer;
+    if (currentMessageId && video.duration > 0) {
+        updateVideoProgress(currentMessageId, video.currentTime, video.duration, currentFileName);
+    }
+}
+
+function onVideoPause() {
+    // Save progress when user pauses
+    if (currentMessageId && elements.videoPlayer.currentTime > 0) {
+        saveWatchProgress();
+    }
+}
+
+/**
+ * Render Continue Watching row
+ */
+async function renderContinueWatching() {
+    const items = Object.entries(watchProgress.items)
+        .map(([id, data]) => ({ messageId: parseInt(id), ...data }))
+        .sort((a, b) => b.last_watched - a.last_watched)
+        .slice(0, 10); // Max 10 items in row
+
+    if (items.length === 0) {
+        elements.continueWatchingSection.style.display = 'none';
+        return;
     }
 
-    try {
-        const response = await fetch(
-            `${OMDB_BASE_URL}?apikey=${OMDB_API_KEY}&t=${encodeURIComponent(title)}&type=movie`
-        );
-        const data = await response.json();
+    elements.continueWatchingSection.style.display = 'block';
 
-        if (data.Response === 'True') {
-            movieCache.set(cacheKey, data);
-            return data;
+    // Render cards
+    elements.continueWatchingRow.innerHTML = items.map(item => {
+        const percent = Math.min(100, Math.round((item.position / item.duration) * 100));
+        const remainingMinutes = Math.ceil((item.duration - item.position) / 60);
+        const { title } = extractMovieTitle(item.file_name);
+
+        return `
+            <div class="continue-card" 
+                 data-message-id="${item.messageId}" 
+                 data-file-name="${escapeHtml(item.file_name)}"
+                 data-resume-position="${item.position}">
+                <div class="continue-card__placeholder">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                        <rect x="2" y="4" width="20" height="16" rx="2"/>
+                        <path d="M2 8h20M2 12h20M7 4v16"/>
+                    </svg>
+                </div>
+                <div class="continue-card__gradient"></div>
+                <div class="continue-card__info">
+                    <h4 class="continue-card__title">${escapeHtml(title)}</h4>
+                    <span class="continue-card__time">${remainingMinutes} min remaining</span>
+                    <div class="continue-card__progress">
+                        <div class="continue-card__progress-bar" style="width: ${percent}%"></div>
+                    </div>
+                </div>
+                <div class="continue-card__play">
+                    <div class="continue-card__play-icon">
+                        <svg viewBox="0 0 24 24" fill="currentColor">
+                            <path d="M8 5v14l11-7z"/>
+                        </svg>
+                    </div>
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    // Load thumbnails/posters for continue watching items
+    for (const item of items) {
+        const card = elements.continueWatchingRow.querySelector(`[data-message-id="${item.messageId}"]`);
+        if (!card) continue;
+
+        // Try to find file in mediaFiles for thumbnail
+        const file = mediaFiles.find(f => f.message_id === item.messageId);
+        const movieData = await searchMovieInfo(item.file_name);
+        const posterUrl = file ? getPosterUrl(movieData, file) : (movieData?.Poster !== 'N/A' ? movieData?.Poster : null);
+
+        if (posterUrl) {
+            const placeholder = card.querySelector('.continue-card__placeholder');
+            if (placeholder) {
+                const img = document.createElement('img');
+                img.className = 'continue-card__poster';
+                img.src = posterUrl;
+                img.alt = movieData?.Title || item.file_name;
+                img.loading = 'lazy';
+                img.onerror = () => { img.style.display = 'none'; };
+                placeholder.replaceWith(img);
+            }
         }
+    }
+}
 
-        const searchResponse = await fetch(
-            `${OMDB_BASE_URL}?apikey=${OMDB_API_KEY}&s=${encodeURIComponent(title)}&type=movie`
-        );
-        const searchData = await searchResponse.json();
+/**
+ * Format remaining time
+ */
+function formatRemainingTime(seconds) {
+    const mins = Math.ceil(seconds / 60);
+    if (mins >= 60) {
+        const hours = Math.floor(mins / 60);
+        const remainMins = mins % 60;
+        return `${hours}h ${remainMins}m remaining`;
+    }
+    return `${mins} min remaining`;
+}
 
-        if (searchData.Response === 'True' && searchData.Search?.length > 0) {
-            const firstResult = searchData.Search[0];
-            const detailResponse = await fetch(
-                `${OMDB_BASE_URL}?apikey=${OMDB_API_KEY}&i=${firstResult.imdbID}`
-            );
-            const detailData = await detailResponse.json();
+// ===========================================
+// SOURCE MANAGEMENT
+// ===========================================
 
-            if (detailData.Response === 'True') {
-                movieCache.set(cacheKey, detailData);
-                return detailData;
+/**
+ * Load sources configuration from Telegram
+ */
+async function loadSources() {
+    try {
+        const config = await invoke('get_sources');
+        if (config && config.sources) {
+            sourcesConfig = config;
+            activeSourceId = config.active_source_id || 'me';
+            console.log(`Loaded ${sourcesConfig.sources.length} sources`);
+            updateSourceDropdown();
+        }
+    } catch (error) {
+        console.error('Failed to load sources:', error);
+    }
+}
+
+/**
+ * Save sources configuration to Telegram
+ */
+async function saveSources() {
+    try {
+        const dataJson = JSON.stringify(sourcesConfig);
+        await invoke('save_sources', { data: dataJson });
+        console.log('Sources config saved');
+    } catch (error) {
+        console.error('Failed to save sources:', error);
+    }
+}
+
+/**
+ * Update the source dropdown with all sources
+ */
+function updateSourceDropdown() {
+    if (!elements.sourceSelect) return;
+
+    elements.sourceSelect.innerHTML = sourcesConfig.sources.map(source =>
+        `<option value="${source.id}" ${source.id === activeSourceId ? 'selected' : ''}>
+            ${escapeHtml(source.name)}
+        </option>`
+    ).join('');
+}
+
+/**
+ * Handle source selection change
+ */
+async function onSourceChange(sourceId) {
+    activeSourceId = sourceId;
+    sourcesConfig.active_source_id = sourceId;
+
+    // Reset media and reload
+    mediaFiles = [];
+    lastMessageId = 0;
+    hasMoreFiles = true;
+
+    await loadMediaFiles(false);
+    saveSources();
+}
+
+/**
+ * Load media from ALL sources combined
+ */
+async function loadAllMedia() {
+    if (isLoading) return;
+
+    isLoading = true;
+    elements.loadingMore.style.display = 'flex';
+
+    const BATCH_SIZE_PER_SOURCE = 12;
+
+    try {
+        let allFiles = [];
+
+        // Load from each source
+        for (const source of sourcesConfig.sources) {
+            try {
+                let files;
+                if (source.id === 'me') {
+                    files = await invoke('list_media', {
+                        offsetId: 0,
+                        limit: BATCH_SIZE_PER_SOURCE
+                    });
+                } else {
+                    files = await invoke('list_media_from_source', {
+                        sourceId: source.id,
+                        offsetId: 0,
+                        limit: BATCH_SIZE_PER_SOURCE
+                    });
+                }
+
+                // Add source info to each file for display
+                files.forEach(f => f.sourceId = source.id);
+                allFiles = [...allFiles, ...files];
+            } catch (error) {
+                console.error(`Failed to load from source ${source.name}:`, error);
             }
         }
 
-        movieCache.set(cacheKey, null);
-        return null;
+        // Sort by most recent (assuming higher message_id = newer)
+        allFiles.sort((a, b) => b.message_id - a.message_id);
+
+        mediaFiles = allFiles;
+        hasMoreFiles = false; // For simplicity, no pagination when loading all
+
+        renderMovieGrid();
+        renderHeroBanner();
     } catch (error) {
-        console.error('OMDB API error:', error);
-        return null;
+        console.error('Load error:', error);
+    }
+
+    isLoading = false;
+    elements.loadingMore.style.display = 'none';
+}
+
+/**
+ * Open Add Source modal
+ */
+function openAddSourceModal() {
+    elements.addSourceModal.style.display = 'flex';
+    elements.sourceSearchInput.value = '';
+    elements.sourceSearchResults.innerHTML = '';
+    renderCurrentSourcesList();
+}
+
+/**
+ * Close Add Source modal
+ */
+function closeAddSourceModal() {
+    elements.addSourceModal.style.display = 'none';
+}
+
+/**
+ * Search for chats to add as source
+ */
+async function searchForSources(query) {
+    if (!query || query.length < 2) {
+        elements.sourceSearchResults.innerHTML = '';
+        return;
+    }
+
+    try {
+        const results = await invoke('search_chats', { query });
+        renderSourceSearchResults(results);
+    } catch (error) {
+        console.error('Search chats error:', error);
+        elements.sourceSearchResults.innerHTML = '<p class="text-muted">Search failed</p>';
     }
 }
 
-function getPosterUrl(omdbData, file = null) {
-    // For now, only OMDB poster supported in Rust version until we add thumb proxy
-    // (Rust backend supports thumb endpoint via Axum? Wait, I didn't verify thumb/photo endpoint)
-    // The previous Python plan had /thumb/{id}
-    // I need to verify if I added /thumb/{id} to server.rs.
-    // I did NOT. 
-    // So for now, use OMDB only.
-
-    if (omdbData?.Poster && omdbData.Poster !== 'N/A') {
-        return omdbData.Poster;
+/**
+ * Render search results in modal
+ */
+function renderSourceSearchResults(results) {
+    if (results.length === 0) {
+        elements.sourceSearchResults.innerHTML = '<p class="text-muted">No chats found</p>';
+        return;
     }
-    return null;
+
+    elements.sourceSearchResults.innerHTML = results.map(source => `
+        <div class="source-result-item" data-source-id="${source.id}" data-source-type="${source.source_type}" data-source-name="${escapeHtml(source.name)}">
+            <div class="source-result-info">
+                <span class="source-result-name">${escapeHtml(source.name)}</span>
+                <span class="source-result-type">${source.source_type}</span>
+            </div>
+            <button class="btn btn-secondary btn-sm">Add</button>
+        </div>
+    `).join('');
+}
+
+/**
+ * Add a source to the configuration
+ */
+async function addSource(source) {
+    // Check if already exists
+    if (sourcesConfig.sources.some(s => s.id === source.id)) {
+        console.log('Source already exists');
+        return;
+    }
+
+    sourcesConfig.sources.push(source);
+    await saveSources();
+    renderCurrentSourcesList();
+
+    // Reload media to include new source
+    await loadAllMedia();
+}
+
+/**
+ * Remove a source from configuration
+ */
+function removeSource(sourceId) {
+    if (sourceId === 'me') return; // Can't remove default
+
+    sourcesConfig.sources = sourcesConfig.sources.filter(s => s.id !== sourceId);
+
+    // If active source was removed, switch to default
+    if (activeSourceId === sourceId) {
+        activeSourceId = 'me';
+        sourcesConfig.active_source_id = 'me';
+    }
+
+    saveSources();
+    updateSourceDropdown();
+    renderCurrentSourcesList();
+}
+
+/**
+ * Render current sources list in modal
+ */
+function renderCurrentSourcesList() {
+    elements.currentSourcesList.innerHTML = sourcesConfig.sources.map(source => `
+        <div class="current-source-item ${source.is_default ? 'is-default' : ''}" data-source-id="${source.id}">
+            <div class="source-result-info">
+                <span class="source-result-name">${escapeHtml(source.name)}</span>
+                <span class="source-result-type">${source.source_type}</span>
+            </div>
+            <button class="source-remove-btn" ${source.is_default ? 'disabled' : ''} title="${source.is_default ? 'Default source' : 'Remove source'}">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+            </button>
+        </div>
+    `).join('');
+}
+
+/**
+ * Render Hero Banner with featured movie and thumbnails
+ */
+let featuredMovieId = null;
+let featuredMovieData = null;
+
+async function renderHeroBanner() {
+    if (mediaFiles.length === 0) return;
+    if (!elements.heroTitle || !elements.heroBackdrop) return; // Guard against missing elements
+
+    // Pick first movie as featured (or random from first 5)
+    const featuredFile = mediaFiles[0];
+    featuredMovieId = featuredFile.message_id;
+
+    const { title } = extractMovieTitle(featuredFile.file_name);
+
+    // Update hero content
+    if (elements.heroTitle) elements.heroTitle.textContent = title;
+    if (elements.heroDescription) elements.heroDescription.textContent = 'Loading movie info...';
+    if (elements.heroGenres) elements.heroGenres.innerHTML = '';
+
+    // Fetch movie data (TMDB primary, OMDB fallback)
+    const movieData = await searchMovieInfo(featuredFile.file_name);
+    featuredMovieData = { file: featuredFile, omdb: movieData };
+
+    if (movieData) {
+        if (elements.heroDescription) elements.heroDescription.textContent = movieData.Plot || 'No description available';
+
+        // Year and rating
+        const meta = [];
+        if (movieData.Year) meta.push(movieData.Year);
+        if (movieData.Rated) meta.push(movieData.Rated);
+        if (movieData.Runtime) meta.push(movieData.Runtime);
+        if (elements.heroMeta) elements.heroMeta.innerHTML = `<span class="hero-badge">HD</span> ${meta.join(' • ')}`;
+
+        // Genres
+        if (movieData.Genre && elements.heroGenres) {
+            elements.heroGenres.innerHTML = movieData.Genre.split(',').map(g =>
+                `<span>${g.trim()}</span>`
+            ).join('');
+        }
+
+        // Set backdrop (Prioritize landscape backdrop, fallback to poster)
+        const backdropUrl = movieData.Backdrop || getPosterUrl(movieData, featuredFile);
+        if (backdropUrl && elements.heroBackdrop) {
+            elements.heroBackdrop.style.backgroundImage = `url(${backdropUrl})`;
+        }
+    }
+
+    // Render thumbnail carousel (first 6 movies)
+    renderHeroThumbnails();
+}
+
+/**
+ * Render thumbnail carousel in hero banner
+ */
+async function renderHeroThumbnails() {
+    if (!elements.heroThumbnails) return;
+
+    const thumbMovies = mediaFiles.slice(0, 6);
+
+    elements.heroThumbnails.innerHTML = thumbMovies.map((file, idx) => `
+        <div class="hero-thumb ${idx === 0 ? 'active' : ''}" 
+             data-message-id="${file.message_id}" 
+             data-file-name="${escapeHtml(file.file_name)}">
+        </div>
+    `).join('');
+
+    // Load posters async
+    for (const file of thumbMovies) {
+        loadThumbPoster(file);
+    }
+
+    // Start auto-rotation
+    startHeroRotation();
+}
+
+/**
+ * Start/Reset hero auto-rotation
+ */
+function startHeroRotation() {
+    stopHeroRotation();
+    heroRotationInterval = setInterval(() => {
+        if (!elements.heroThumbnails) return;
+
+        const thumbs = Array.from(elements.heroThumbnails.querySelectorAll('.hero-thumb'));
+        if (thumbs.length === 0) return;
+
+        let activeIndex = thumbs.findIndex(t => t.classList.contains('active'));
+        // If none active (shouldn't happen), start at 0
+        if (activeIndex === -1) activeIndex = 0;
+
+        let nextIndex = (activeIndex + 1) % thumbs.length;
+
+        const nextThumb = thumbs[nextIndex];
+        if (nextThumb) {
+            const messageId = parseInt(nextThumb.dataset.messageId);
+            const fileName = nextThumb.dataset.fileName;
+            selectHeroMovie(messageId, fileName);
+        }
+    }, HERO_ROTATION_DELAY);
+}
+
+function stopHeroRotation() {
+    if (heroRotationInterval) {
+        clearInterval(heroRotationInterval);
+        heroRotationInterval = null;
+    }
+}
+
+/**
+ * Load poster for hero thumbnail
+ */
+async function loadThumbPoster(file) {
+    const thumb = elements.heroThumbnails.querySelector(`[data-message-id="${file.message_id}"]`);
+    if (!thumb) return;
+
+    const movieData = await searchMovieInfo(file.file_name);
+    const posterUrl = getPosterUrl(movieData, file);
+
+    if (posterUrl) {
+        const img = document.createElement('img');
+        img.src = posterUrl;
+        img.alt = movieData?.Title || file.file_name;
+        img.loading = 'lazy';
+        thumb.appendChild(img);
+    }
+}
+
+/**
+ * Update hero banner when thumbnail is clicked
+ */
+async function selectHeroMovie(messageId, fileName) {
+    // Reset rotation timer
+    startHeroRotation();
+
+    // Update active state
+    if (elements.heroThumbnails) {
+        elements.heroThumbnails.querySelectorAll('.hero-thumb').forEach(t => {
+            t.classList.toggle('active', parseInt(t.dataset.messageId) === messageId);
+        });
+    }
+
+    featuredMovieId = messageId;
+    const { title } = extractMovieTitle(fileName);
+
+    elements.heroTitle.textContent = title;
+    elements.heroDescription.textContent = 'Loading...';
+
+    const movieData = await searchMovieInfo(fileName);
+    const file = mediaFiles.find(f => f.message_id === messageId);
+    featuredMovieData = { file, omdb: movieData };
+
+    if (movieData) {
+        elements.heroDescription.textContent = movieData.Plot || 'No description available';
+
+        const meta = [];
+        if (movieData.Year) meta.push(movieData.Year);
+        if (movieData.Rated) meta.push(movieData.Rated);
+        if (movieData.Runtime) meta.push(movieData.Runtime);
+        elements.heroMeta.innerHTML = `<span class="hero-badge">HD</span> ${meta.join(' • ')}`;
+
+        if (movieData.Genre) {
+            elements.heroGenres.innerHTML = movieData.Genre.split(',').map(g =>
+                `<span>${g.trim()}</span>`
+            ).join('');
+        }
+
+        const backdropUrl = movieData.Backdrop || getPosterUrl(movieData, file);
+        if (backdropUrl) {
+            elements.heroBackdrop.style.backgroundImage = `url(${backdropUrl})`;
+        }
+    }
 }
 
 // ===========================================
@@ -422,7 +955,18 @@ async function onAuthReady() {
     elements.mainScreen.style.display = 'flex';
     elements.logoutBtn.style.display = 'block';
 
-    loadMediaFiles();
+    // Load sources from Telegram
+    await loadSources();
+
+    // Load watch progress from Telegram
+    await loadWatchProgress();
+
+    // Load media files from all sources
+    await loadMediaFiles(false);
+
+    // Render Continue Watching
+    renderContinueWatching();
+
     loadUserProfile();
 }
 
@@ -462,26 +1006,37 @@ async function loadMediaFiles(append = false) {
     isLoading = true;
     elements.loadingMore.style.display = 'flex';
 
-    const BATCH_SIZE = 24;
+    const BATCH_SIZE = 50;
 
     try {
         const offsetId = append ? lastMessageId : 0;
-        // invoke('list_media', { offsetId: ..., limit: ... })
-        // Rust args: offset_id, limit
-        const files = await invoke('list_media', {
-            offsetId: offsetId,
-            limit: BATCH_SIZE
-        });
+        let files = [];
+
+        if (activeSourceId === 'me') {
+            files = await invoke('list_media', {
+                offsetId: offsetId,
+                limit: BATCH_SIZE
+            });
+        } else {
+            // Load from specific source
+            files = await invoke('list_media_from_source', {
+                sourceId: activeSourceId,
+                offsetId: offsetId,
+                limit: BATCH_SIZE
+            });
+        }
 
         if (append) {
             mediaFiles = [...mediaFiles, ...files];
         } else {
             mediaFiles = files;
-            hasMoreFiles = true;
         }
 
         if (files.length > 0) {
             lastMessageId = files[files.length - 1].message_id;
+            hasMoreFiles = true;
+        } else {
+            hasMoreFiles = false;
         }
 
         if (files.length < BATCH_SIZE) {
@@ -489,9 +1044,11 @@ async function loadMediaFiles(append = false) {
         }
 
         renderMovieGrid();
+        if (!append) renderHeroBanner();
 
     } catch (error) {
         console.error('Load error:', error);
+        hasMoreFiles = false;
     }
 
     isLoading = false;
@@ -634,42 +1191,130 @@ function toggleTheme() {
 }
 
 // ===========================================
-// OMDB API INTEGRATION
+// MOVIE API INTEGRATION (TMDB Primary + OMDB Fallback)
 // ===========================================
 
+const TMDB_API_KEY = '5ce9d50b730d33e675c7b5430cea4b52';
+const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
+const TMDB_IMAGE_BASE = 'https://image.tmdb.org/t/p/w500';
+const TMDB_BACKDROP_BASE = 'https://image.tmdb.org/t/p/w1280';
+
+const OMDB_API_KEY = 'e0fcddee';
+const OMDB_BASE_URL = 'https://www.omdbapi.com';
+
+/**
+ * Improved movie title extraction from filename
+ */
 function extractMovieTitle(filename) {
     let title = filename;
+
+    // Remove file extension
     title = title.replace(/\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v)$/i, '');
 
+    // Extract year FIRST - before any cleaning that might remove it
+    const yearMatch = title.match(/\b(19|20)\d{2}\b/);
+    const year = yearMatch ? yearMatch[0] : null;
+
+    // Remove year from title to help cleanup
+    if (year) {
+        title = title.replace(year, ' ');
+    }
+
+    // Remove common release group patterns at end
+    title = title.replace(/[-.]?(XDMovi|YIFY|YTS|RARBG|SPARKS|GECKOS|FGT|EVO|AMZN|NF|WEB).*$/i, '');
+
     const patterns = [
-        /\[.*?\]/g,
-        /\(.*?\)/g,
-        /\{.*?\}/g,
-        /\b(1080p|720p|480p|2160p|4k|uhd|hdr|hdr10|dolby|atmos)\b/gi,
-        /\b(bluray|brrip|bdrip|webrip|web-dl|webdl|hdtv|dvdrip|dvdscr)\b/gi,
-        /\b(x264|x265|h264|h265|hevc|avc|xvid|divx)\b/gi,
-        /\b(aac|ac3|dts|flac|mp3|eac3|truehd)\b/gi,
-        /\b(yts|yify|rarbg|ettv|eztv|sparks|geckos|amzn|nf|hulu)\b/gi,
-        /\b(extended|unrated|directors?\.?cut|theatrical|remastered)\b/gi,
-        /\b(dual|multi|audio|subs?|subtitles?|english|hindi|tamil|telugu)\b/gi,
-        /\b(proper|repack|real|internal)\b/gi,
-        /\b(s\d{1,2}e\d{1,2}|season\s?\d+|episode\s?\d+)\b/gi,
-        /\b(19|20)\d{2}\b/g,
-        /[-_.]+/g,
-        /\s+/g,
+        /\(\s*\)/g,                                                   // Empty parentheses ( )
+        /\([^)]*$/g,                                                  // Unclosed parentheses at end (e.g. "(D")
+        /\[.*?\]/g,                                                    // [anything]
+        /\{.*?\}/g,                                                    // {anything}
+        /\b(S\d{1,2}E\d{1,2}|Season\s?\d+|Episode\s?\d+)\b/gi,        // Series patterns
+        /\b(1080|720|480|2160|4K|UHD|HDR|HDR10|SDR)p?\b/gi,          // Quality (optional 'p' to catch 1080 etc)
+        /\b(BluRay|BRRip|BDRip|WEBRip|WEB-DL|WEBDL|HDTV|DVDRip|DVDScr|HDRip|HQ)\b/gi,  // Source
+        /\b(x264|x265|H\.?264|H\.?265|HEVC|AVC|XviD|DivX|AV1)\b/gi,  // Codec
+        /\b(AAC|AC3|DTS|FLAC|MP3|EAC3|TrueHD|Atmos|DD\+?5\.?1|DDP?\d\.?\d?)\b/gi,  // Audio
+        /\b(Dual|Multi|Audio|Subs?|Subtitles?|English|Hindi|Tamil|Telugu|Kannada|Malayalam|Korean|Japanese)\b/gi,
+        /\b(Extended|Unrated|Directors?\.?Cut|Theatrical|Remastered|IMAX)\b/gi,
+        /\b(PROPER|REPACK|REAL|INTERNAL)\b/gi,
+        /\b(Yamraaj|XDMovi|MoviesMod|Pahe|PSA|QxR|USURY)\b/gi,        // Common release tags
+        /www\.[^\s]+/gi,                                             // URLs
     ];
 
     for (const pattern of patterns) {
         title = title.replace(pattern, ' ');
     }
 
-    return title.trim().substring(0, 50);
+    // Clean up separators and whitespace
+    title = title.replace(/[-_.]+/g, ' ');
+    title = title.replace(/\s+/g, ' ');
+    title = title.trim();
+
+    // Remove specific trailing 3-4 digit numbers (likely resolution fragments like 108)
+    title = title.replace(/\s\d{3,4}$/, '');
+    title = title.trim();
+
+    // Take only first meaningful part (before weird characters)
+    const parts = title.split(/[+|]/);
+    title = parts[0].trim();
+
+    // Limit length
+    if (title.length > 40) {
+        title = title.substring(0, 40).trim();
+    }
+
+    return { title, year }; // Return extracted year too
 }
 
+/**
+ * Search TMDB API (primary)
+ */
+async function searchTMDB(title, year = null) {
+    if (!title) return null;
+
+    const cacheKey = `tmdb_${title.toLowerCase()}_${year || ''}`;
+    if (movieCache.has(cacheKey)) {
+        return movieCache.get(cacheKey);
+    }
+
+    try {
+        let url = `${TMDB_BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(title)}`;
+        if (year) url += `&year=${year}`;
+
+        const response = await fetch(url);
+        if (!response.ok) throw new Error('TMDB API error');
+
+        const data = await response.json();
+
+        if (data.results && data.results.length > 0) {
+            const movie = data.results[0];
+            const result = {
+                Title: movie.title,
+                Year: movie.release_date?.split('-')[0] || '',
+                Plot: movie.overview,
+                Poster: movie.poster_path ? `${TMDB_IMAGE_BASE}${movie.poster_path}` : null,
+                Backdrop: movie.backdrop_path ? `${TMDB_BACKDROP_BASE}${movie.backdrop_path}` : null,
+                imdbRating: movie.vote_average?.toFixed(1),
+                Genre: '', // Would need another call to get genres
+                source: 'tmdb'
+            };
+            movieCache.set(cacheKey, result);
+            return result;
+        }
+
+        return null;
+    } catch (error) {
+        console.error('TMDB API error:', error);
+        return null;
+    }
+}
+
+/**
+ * Search OMDB API (fallback)
+ */
 async function searchOMDB(title) {
     if (!title) return null;
 
-    const cacheKey = title.toLowerCase();
+    const cacheKey = `omdb_${title.toLowerCase()}`;
     if (movieCache.has(cacheKey)) {
         return movieCache.get(cacheKey);
     }
@@ -681,10 +1326,12 @@ async function searchOMDB(title) {
         const data = await response.json();
 
         if (data.Response === 'True') {
+            data.source = 'omdb';
             movieCache.set(cacheKey, data);
             return data;
         }
 
+        // Try search
         const searchResponse = await fetch(
             `${OMDB_BASE_URL}?apikey=${OMDB_API_KEY}&s=${encodeURIComponent(title)}&type=movie`
         );
@@ -698,6 +1345,7 @@ async function searchOMDB(title) {
             const detailData = await detailResponse.json();
 
             if (detailData.Response === 'True') {
+                detailData.source = 'omdb';
                 movieCache.set(cacheKey, detailData);
                 return detailData;
             }
@@ -711,15 +1359,31 @@ async function searchOMDB(title) {
     }
 }
 
-function getPosterUrl(omdbData, file = null) {
-    // Priority 1: Telegram's own thumbnail (if available)
-    if (file?.has_thumb) {
-        return `${BACKEND_URL}/thumb/${file.message_id}`;
+/**
+ * Search movie info - TMDB first, then OMDB fallback
+ */
+async function searchMovieInfo(filename) {
+    const { title, year } = extractMovieTitle(filename);
+    if (!title || title.length < 2) return null;
+
+    // Try TMDB first
+    let result = await searchTMDB(title, year);
+    if (result) return result;
+
+    // Fallback to OMDB
+    result = await searchOMDB(title);
+    return result;
+}
+
+function getPosterUrl(movieData, file = null) {
+    // Priority 1: Movie API poster
+    if (movieData?.Poster && movieData.Poster !== 'N/A') {
+        return movieData.Poster;
     }
 
-    // Priority 2: OMDB poster
-    if (omdbData?.Poster && omdbData.Poster !== 'N/A') {
-        return omdbData.Poster;
+    // Priority 2: Telegram's own thumbnail (fallback)
+    if (file?.has_thumb) {
+        return `${BACKEND_URL}/thumb/${file.message_id}`;
     }
 
     return null;
@@ -787,50 +1451,86 @@ function sortFiles(files, sortKey) {
 // ===========================================
 
 async function renderMovieGrid() {
-    const sorted = sortFiles(mediaFiles, currentSort);
-
-    if (sorted.length === 0) {
-        elements.movieGrid.innerHTML = '';
-        elements.emptyState.style.display = 'flex';
+    if (mediaFiles.length === 0) {
+        if (elements.emptyState) elements.emptyState.style.display = 'flex';
+        // Clear sections if empty
+        if (elements.latestReleasesRow) elements.latestReleasesRow.innerHTML = '';
+        if (elements.movieGrid) elements.movieGrid.innerHTML = '';
         return;
     }
+    if (elements.emptyState) elements.emptyState.style.display = 'none';
 
-    elements.emptyState.style.display = 'none';
+    // Sort files logic
+    let sorted = [...mediaFiles];
+    if (currentSort === 'date-desc') {
+        sorted.sort((a, b) => b.message_id - a.message_id);
+    } else if (currentSort === 'date-asc') {
+        sorted.sort((a, b) => a.message_id - b.message_id);
+    } else if (currentSort === 'size-desc') {
+        sorted.sort((a, b) => b.file_size - a.file_size);
+    }
 
-    elements.movieGrid.innerHTML = sorted.map((file, index) => `
-        <div class="movie-card movie-card--skeleton" 
-             data-message-id="${file.message_id}" 
-             data-file-name="${escapeHtml(file.file_name)}"
-             data-index="${index}">
-        </div>
-    `).join('');
+    // 1. Render Latest Releases (Top 15) to Horizontal Row
+    if (elements.latestReleasesRow) {
+        renderSectionRow(sorted.slice(0, 15), elements.latestReleasesRow);
+    }
 
-    for (let i = 0; i < sorted.length; i++) {
-        const file = sorted[i];
-        const title = extractMovieTitle(file.file_name);
-        const omdbData = await searchOMDB(title);
+    // 2. Render Main Grid (All Movies)
+    if (elements.movieGrid) {
+        elements.movieGrid.innerHTML = sorted.map((file, index) => `
+            <div class="movie-card movie-card--skeleton" data-index="${index}"></div>
+        `).join('');
 
-        updateMovieCard(file, omdbData, i);
+        for (let i = 0; i < sorted.length; i++) {
+            const file = sorted[i];
+            const movieData = await searchMovieInfo(file.file_name);
 
-        if (i % 5 === 0) {
-            await new Promise(resolve => setTimeout(resolve, 100));
+            updateMovieCard(file, movieData, i, elements.movieGrid, 'grid');
+
+            // Batch rendering for grid to prevent freeze
+            if (i % 8 === 0) {
+                await new Promise(resolve => setTimeout(resolve, 50));
+            }
         }
     }
 }
 
-function updateMovieCard(file, omdbData, index) {
-    const card = elements.movieGrid.querySelector(`[data-index="${index}"]`);
+/**
+ * Render a horizontal scrolling row of movies
+ */
+async function renderSectionRow(files, container) {
+    if (!container) return;
+
+    // Render Skeletons first
+    container.innerHTML = files.map((file, index) => `
+        <div class="movie-card movie-card--skeleton" data-row-index="${index}"></div>
+    `).join('');
+
+    // Update with data
+    for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const movieData = await searchMovieInfo(file.file_name);
+        updateMovieCard(file, movieData, i, container, 'row');
+    }
+}
+
+function updateMovieCard(file, movieData, index, container, type = 'grid') {
+    const selector = type === 'row' ? `[data-row-index="${index}"]` : `[data-index="${index}"]`;
+    const card = container.querySelector(selector);
     if (!card) return;
 
-    // Prioritize Telegram thumbnail, fallback to OMDB
-    const posterUrl = getPosterUrl(omdbData, file);
-    const title = omdbData?.Title || extractMovieTitle(file.file_name);
-    const year = omdbData?.Year || '';
-    const rating = omdbData?.imdbRating || '';
-    const duration = omdbData?.Runtime || formatDuration(file.duration);
-    const genre = omdbData?.Genre || '';
+    // Prioritize Telegram thumbnail, fallback to API poster
+    const posterUrl = getPosterUrl(movieData, file);
+    const { title: extractedTitle } = extractMovieTitle(file.file_name);
+    const title = movieData?.Title || extractedTitle;
+    const year = movieData?.Year || '';
+    const rating = movieData?.imdbRating || '';
+    const duration = movieData?.Runtime || formatDuration(file.duration);
+    const genre = movieData?.Genre || '';
 
     card.className = 'movie-card';
+    card.dataset.messageId = file.message_id;
+    card.dataset.fileName = file.file_name;
     card.innerHTML = `
         ${posterUrl
             ? `<img class="movie-card__poster" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; this.parentElement.classList.add('poster-error');">`
@@ -872,7 +1572,7 @@ function updateMovieCard(file, omdbData, index) {
         openPlayerScreen(file.message_id, file.file_name);
     };
 
-    card.dataset.omdb = JSON.stringify(omdbData || {});
+    card.dataset.omdb = JSON.stringify(movieData || {});
 }
 
 // ===========================================
@@ -881,8 +1581,9 @@ function updateMovieCard(file, omdbData, index) {
 
 async function openPlayerScreen(messageId, fileName) {
     currentMessageId = messageId;
+    currentFileName = fileName;  // Store for progress tracking
 
-    // Build streaming URL - direct to Python backend
+    // Build streaming URL - direct to Rust backend
     currentStreamUrl = `${BACKEND_URL}/stream/${messageId}`;
 
     elements.playerTitle.textContent = fileName;
@@ -894,6 +1595,19 @@ async function openPlayerScreen(messageId, fileName) {
 
     // Setup audio track detection
     setupAudioTrackDetection();
+
+    // Start progress tracking
+    startProgressTracking();
+
+    // Resume from saved position if available
+    const savedPosition = getSavedPosition(messageId);
+    if (savedPosition > 0) {
+        elements.videoPlayer.addEventListener('loadedmetadata', function onLoaded() {
+            elements.videoPlayer.removeEventListener('loadedmetadata', onLoaded);
+            elements.videoPlayer.currentTime = savedPosition;
+            console.log(`Resuming playback from ${savedPosition.toFixed(1)}s`);
+        });
+    }
 
     // Auto play
     elements.videoPlayer.play().catch(() => { });
@@ -953,12 +1667,27 @@ function setupAudioTrackDetection() {
 }
 
 function closePlayerScreen() {
-    elements.videoPlayer.pause();
-    elements.videoPlayer.src = '';
+    // Save final progress before closing
+    const video = elements.videoPlayer;
+    if (currentMessageId && video.currentTime > 0 && video.duration > 0) {
+        updateVideoProgress(currentMessageId, video.currentTime, video.duration, currentFileName);
+        saveWatchProgress();
+    }
+
+    // Stop progress tracking
+    stopProgressTracking();
+
+    video.pause();
+    video.src = '';
     elements.playerScreen.style.display = 'none';
     elements.mainScreen.style.display = 'flex';
+
+    // Refresh Continue Watching section
+    renderContinueWatching();
+
     currentMessageId = null;
     currentStreamUrl = null;
+    currentFileName = null;
 
     // Hide audio track selector
     const audioTrackContainer = document.getElementById('audio-track-container');
@@ -1045,15 +1774,15 @@ function setupEventListeners() {
 
     // Search
     let searchTimeout;
-    elements.searchInput.addEventListener('input', (e) => {
+    elements.searchInput?.addEventListener('input', (e) => {
         clearTimeout(searchTimeout);
         searchTimeout = setTimeout(() => {
             searchFiles(e.target.value);
         }, 300);
     });
 
-    // Sort
-    elements.sortSelect.addEventListener('change', (e) => {
+    // Sort (only if element exists)
+    elements.sortSelect?.addEventListener('change', (e) => {
         currentSort = e.target.value;
         renderMovieGrid();
     });
@@ -1065,6 +1794,106 @@ function setupEventListeners() {
             const messageId = parseInt(card.dataset.messageId);
             const fileName = card.dataset.fileName;
             openPlayerScreen(messageId, fileName);
+        }
+    });
+
+    // Continue Watching row click handling
+    elements.continueWatchingRow?.addEventListener('click', (e) => {
+        const card = e.target.closest('.continue-card');
+        if (card) {
+            const messageId = parseInt(card.dataset.messageId);
+            const fileName = card.dataset.fileName;
+            openPlayerScreen(messageId, fileName);
+        }
+    });
+
+    // Hero thumbnails click handling
+    elements.heroThumbnails?.addEventListener('click', (e) => {
+        const thumb = e.target.closest('.hero-thumb');
+        if (thumb) {
+            const messageId = parseInt(thumb.dataset.messageId);
+            const fileName = thumb.dataset.fileName;
+            selectHeroMovie(messageId, fileName);
+        }
+    });
+
+    // Hero Play button
+    elements.heroPlayBtn?.addEventListener('click', () => {
+        if (featuredMovieData?.file) {
+            openPlayerScreen(featuredMovieData.file.message_id, featuredMovieData.file.file_name);
+        }
+    });
+
+    // Sidebar navigation
+    elements.sidebarItems.forEach(item => {
+        item.addEventListener('click', () => {
+            const view = item.dataset.view;
+
+            // Update active state
+            elements.sidebarItems.forEach(i => i.classList.remove('active'));
+            item.classList.add('active');
+
+            // Toggle views
+            if (view === 'search') {
+                elements.searchView.style.display = 'block';
+                elements.heroBanner.style.display = 'none';
+                elements.continueWatchingSection.style.display = 'none';
+                elements.allMoviesSection.style.display = 'none';
+                elements.searchInput?.focus();
+            } else if (view === 'home') {
+                elements.searchView.style.display = 'none';
+                elements.heroBanner.style.display = 'block';
+                elements.allMoviesSection.style.display = 'block';
+                renderContinueWatching();
+            }
+        });
+    });
+
+    // Source selector change
+    elements.sourceSelect?.addEventListener('change', (e) => {
+        onSourceChange(e.target.value);
+    });
+
+    // Add Source button
+    elements.addSourceBtn?.addEventListener('click', openAddSourceModal);
+
+    // Close Source Modal
+    elements.closeSourceModal?.addEventListener('click', closeAddSourceModal);
+
+    // Modal backdrop click to close
+    elements.addSourceModal?.querySelector('.modal-backdrop')?.addEventListener('click', closeAddSourceModal);
+
+    // Source search input
+    let sourceSearchTimeout;
+    elements.sourceSearchInput?.addEventListener('input', (e) => {
+        clearTimeout(sourceSearchTimeout);
+        sourceSearchTimeout = setTimeout(() => {
+            searchForSources(e.target.value);
+        }, 300);
+    });
+
+    // Add source from search results
+    elements.sourceSearchResults?.addEventListener('click', (e) => {
+        const item = e.target.closest('.source-result-item');
+        if (item && (e.target.tagName === 'BUTTON' || e.target.closest('button'))) {
+            const source = {
+                id: item.dataset.sourceId,
+                source_type: item.dataset.sourceType,
+                name: item.dataset.sourceName,
+                is_default: false
+            };
+            addSource(source);
+        }
+    });
+
+    // Remove source from current sources list
+    elements.currentSourcesList?.addEventListener('click', (e) => {
+        const removeBtn = e.target.closest('.source-remove-btn');
+        if (removeBtn && !removeBtn.disabled) {
+            const item = removeBtn.closest('.current-source-item');
+            if (item) {
+                removeSource(item.dataset.sourceId);
+            }
         }
     });
 

@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 mod telegram;
 mod server;
 
-use telegram::{TelegramClient, AuthState, MediaFile};
+use telegram::{TelegramClient, AuthState, MediaFile, WatchProgressData, SourcesConfig, MediaSource};
 
 // ============================================================================
 // Tauri Commands - Bridge Frontend to Rust Client
@@ -89,6 +89,18 @@ async fn check_backend_health() -> Result<bool, String> {
     }
 }
 
+/// Get watch progress from Telegram Saved Messages
+#[tauri::command]
+async fn get_watch_progress(client: State<'_, TelegramClient>) -> Result<WatchProgressData, String> {
+    client.get_watch_progress().await
+}
+
+/// Save watch progress to Telegram Saved Messages
+#[tauri::command]
+async fn save_watch_progress(client: State<'_, TelegramClient>, data: String) -> Result<bool, String> {
+    client.save_watch_progress(data).await
+}
+
 /// Open URL in external player
 #[tauri::command]
 async fn open_in_player(player: String, url: String) -> Result<(), String> {
@@ -112,6 +124,31 @@ async fn open_in_player(player: String, url: String) -> Result<(), String> {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("Failed to open player: {}", e)),
     }
+}
+
+/// Get sources configuration
+#[tauri::command]
+async fn get_sources(client: State<'_, TelegramClient>) -> Result<SourcesConfig, String> {
+    client.get_sources().await
+}
+
+/// Save sources configuration
+#[tauri::command]
+async fn save_sources(client: State<'_, TelegramClient>, data: String) -> Result<bool, String> {
+    client.save_sources(data).await
+}
+
+/// List media from a specific source
+#[tauri::command]
+async fn list_media_from_source(client: State<'_, TelegramClient>, source_id: String, offset_id: i32, limit: i32) -> Result<Vec<MediaFile>, String> {
+    let limit = if limit < 0 { 50 } else { limit as usize };
+    client.list_media_from_source(source_id, limit, offset_id).await
+}
+
+/// Search chats to add as source
+#[tauri::command]
+async fn search_chats(client: State<'_, TelegramClient>, query: String) -> Result<Vec<MediaSource>, String> {
+    client.search_chats(query).await
 }
 
 // ============================================================================
@@ -162,7 +199,13 @@ pub fn run() {
             list_media,
             search_media,
             check_backend_health,
-            open_in_player
+            open_in_player,
+            get_watch_progress,
+            save_watch_progress,
+            get_sources,
+            save_sources,
+            list_media_from_source,
+            search_chats
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mirai Stream");
