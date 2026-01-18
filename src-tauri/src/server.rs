@@ -123,43 +123,75 @@ async fn stream_video(
     // 3. Clone what we need for the async stream
     let telegram_client = state.telegram_client.clone();
 
-    // Telegram chunk size (must be divisible by 4096)
+    // Telegram chunk size - 512KB max allowed by grammers library
     const CHUNK_SIZE: i64 = 524288; // 512KB chunks
+    const PREFETCH_BUFFER: usize = 8; // Prefetch 8 chunks ahead (4MB buffer)
 
-    // 4. Create async stream that continuously yields chunks
-    let byte_stream = stream! {
-        let mut current_offset = start;
-        let target_end = end + 1; // exclusive end
+    // 4. Create a channel for prefetched chunks
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(PREFETCH_BUFFER);
 
-        while current_offset < target_end {
-            let remaining = target_end - current_offset;
+    // 5. Spawn a background task to prefetch chunks
+    let prefetch_client = telegram_client.clone();
+    let prefetch_source = query.source.clone();
+    let prefetch_start = start;
+    let prefetch_end = end + 1;
+
+    tokio::spawn(async move {
+        let mut current_offset = prefetch_start;
+        let mut consecutive_failures: u32 = 0;
+        const MAX_FAILURES: u32 = 5;
+
+        while current_offset < prefetch_end {
+            let remaining = prefetch_end - current_offset;
             let chunk_limit = remaining.min(CHUNK_SIZE) as i32;
 
-            // Fetch chunk from Telegram
-            match telegram_client
-                .stream_file_chunk(id, query.source.clone(), current_offset, chunk_limit)
+            match prefetch_client
+                .stream_file_chunk(id, prefetch_source.clone(), current_offset, chunk_limit)
                 .await
             {
                 Ok(data) => {
-                    let bytes_received = data.len() as i64;
-                    if bytes_received == 0 {
-                        // End of file reached
+                    let bytes_len = data.len() as i64;
+                    if bytes_len == 0 {
                         break;
                     }
+                    consecutive_failures = 0;
+                    current_offset += bytes_len;
 
-                    current_offset += bytes_received;
+                    // Send to buffer - if receiver is dropped, stop prefetching
+                    if tx.send(Ok(data)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    consecutive_failures += 1;
+                    if consecutive_failures >= MAX_FAILURES {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                    // Brief retry delay
+                    tokio::time::sleep(tokio::time::Duration::from_millis(
+                        50 * consecutive_failures as u64,
+                    ))
+                    .await;
+                }
+            }
+        }
+    });
+
+    // 6. Create stream that reads from the prefetch buffer
+    let byte_stream = stream! {
+        while let Some(result) = rx.recv().await {
+            match result {
+                Ok(data) => {
                     yield Ok::<_, std::io::Error>(data);
                 }
                 Err(e) => {
-                    eprintln!("Stream chunk error at offset {}: {}", current_offset, e);
-                    // Yield error to terminate stream gracefully
                     yield Err(std::io::Error::new(std::io::ErrorKind::Other, e));
                     break;
                 }
             }
         }
-
-        info!("Stream complete for id={}, final offset={}", id, current_offset);
+        info!("Stream complete for id={}", id);
     };
 
     // 5. Convert stream to axum Body

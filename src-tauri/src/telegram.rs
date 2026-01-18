@@ -1,5 +1,5 @@
 use grammers_client::types::photo_sizes::PhotoSize;
-use grammers_client::types::{Chat, LoginToken, PasswordToken, User};
+use grammers_client::types::{Chat, LoginToken, Message, PasswordToken, User};
 use grammers_client::{Client, Config, InitParams, SignInError};
 use grammers_session::Session;
 
@@ -27,6 +27,10 @@ pub struct TelegramClient {
 
     // OPTIMIZATION: Cache for chat lookups by ID (used in list_media_from_source)
     chat_cache: Arc<RwLock<HashMap<i64, Chat>>>,
+
+    // OPTIMIZATION: Cache for message lookups during streaming (source:msg_id -> Message)
+    // This dramatically reduces API calls during video playback
+    message_cache: Arc<RwLock<HashMap<String, Message>>>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -94,6 +98,7 @@ impl TelegramClient {
             session_path: Arc::new(RwLock::new(None)),
             cached_me: Arc::new(RwLock::new(None)),
             chat_cache: Arc::new(RwLock::new(HashMap::new())),
+            message_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -442,6 +447,7 @@ impl TelegramClient {
     }
 
     // Core Streaming Function - Zero-Storage MTProto streaming (OPTIMIZED: uses cached user)
+    // With timeout, retry logic, and robust error handling for smooth streaming
     pub async fn stream_file_chunk(
         &self,
         message_id: i32,
@@ -449,68 +455,135 @@ impl TelegramClient {
         offset: i64,
         limit: i32,
     ) -> Result<Vec<u8>, String> {
-        let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        const CHUNK_TIMEOUT: Duration = Duration::from_secs(15); // Timeout per chunk fetch
+        const MAX_RETRIES: u32 = 3; // Maximum retry attempts
+        const CHUNK_SIZE: i32 = 524288; // 512KB chunks - maximum allowed by grammers library
 
         let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let _client = client_guard.as_ref().ok_or("Client not initialized")?;
 
         // Get chat to fetch from (default to "me")
         let source = source_id.unwrap_or_else(|| "me".to_string());
+
+        // Drop the lock before calling get_chat_by_source_id to avoid lock contention
+        drop(client_guard);
         let chat = self.get_chat_by_source_id(&source).await?;
 
-        // Fetch the specific message by ID
-        let msgs = client
-            .get_messages_by_id(&chat, &[message_id])
-            .await
-            .map_err(|e| e.to_string())?;
-        let msg = msgs
-            .first()
-            .ok_or("Message not found")?
-            .as_ref()
-            .ok_or("Message was deleted")?;
+        // Re-acquire the lock after getting chat
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+
+        // Create cache key for this message
+        let cache_key = format!("{}:{}", source, message_id);
+
+        // Try to get message from cache first
+        let msg = {
+            let cache = self.message_cache.read().await;
+            cache.get(&cache_key).cloned()
+        };
+
+        let msg = match msg {
+            Some(cached_msg) => cached_msg,
+            None => {
+                // Not in cache, fetch from Telegram with retry
+                let mut retry_count = 0;
+                let fetched_msg = loop {
+                    match client.get_messages_by_id(&chat, &[message_id]).await {
+                        Ok(msgs) => {
+                            let message = msgs
+                                .first()
+                                .ok_or("Message not found")?
+                                .as_ref()
+                                .ok_or("Message was deleted")?;
+                            break message.clone();
+                        }
+                        Err(e) => {
+                            retry_count += 1;
+                            if retry_count >= MAX_RETRIES {
+                                return Err(format!(
+                                    "Failed to get message after {} retries: {}",
+                                    MAX_RETRIES, e
+                                ));
+                            }
+                            warn!(
+                                "Retry {}/{} getting message {}: {}",
+                                retry_count, MAX_RETRIES, message_id, e
+                            );
+                            tokio::time::sleep(Duration::from_millis(200 * retry_count as u64))
+                                .await;
+                        }
+                    }
+                };
+
+                // Store in cache for future chunk requests
+                {
+                    let mut cache = self.message_cache.write().await;
+                    // Limit cache size to prevent memory bloat (keep last 10 messages)
+                    if cache.len() >= 10 {
+                        // Remove oldest entry (simple approach - just clear if too big)
+                        let first_key = cache.keys().next().cloned();
+                        if let Some(key) = first_key {
+                            cache.remove(&key);
+                        }
+                    }
+                    cache.insert(cache_key, fetched_msg.clone());
+                }
+
+                fetched_msg
+            }
+        };
 
         // Get media from message
         let media = msg.media().ok_or("No media in message")?;
 
-        // Log video info for debugging
-        if let grammers_client::types::Media::Document(ref doc) = media {
-            info!(
-                "Streaming document: name={}, size={}, offset={}, limit={}",
-                doc.name(),
-                doc.size(),
-                offset,
-                limit
-            );
+        // Log video info for debugging (only on first chunk to reduce log spam)
+        if offset == 0 {
+            if let grammers_client::types::Media::Document(ref doc) = media {
+                info!(
+                    "Starting stream: name={}, size={}, chunk_size={}",
+                    doc.name(),
+                    doc.size(),
+                    CHUNK_SIZE
+                );
+            }
         }
 
         // Wrap media in Downloadable enum
         let downloadable = grammers_client::types::Downloadable::Media(media);
 
-        // Use iter_download for zero-storage streaming
-        // This fetches bytes directly into memory via MTProto's upload.getFile
-        //
-        // Note: DownloadIter uses chunk_size and skip_chunks to control offset.
-        // We set a chunk size aligned with Telegram's requirements (MIN_CHUNK_SIZE = 4096)
-        // and calculate how many chunks to skip based on the requested offset.
+        // Calculate chunk positioning - avoid i32 overflow in grammers skip_chunks
+        // grammers does (limit * n) as i64 internally but limit*n can overflow i32
+        const MAX_SAFE_SKIP: i32 = 4000; // Stay safely under i32::MAX / CHUNK_SIZE
 
-        const CHUNK_SIZE: i32 = 524288; // 512KB chunks (divisible by 4096)
-
-        let chunks_to_skip = (offset / CHUNK_SIZE as i64) as i32;
+        let total_chunks_to_skip = offset / CHUNK_SIZE as i64;
         let offset_in_chunk = (offset % CHUNK_SIZE as i64) as usize;
 
-        let mut download = client
-            .iter_download(&downloadable)
-            .chunk_size(CHUNK_SIZE)
-            .skip_chunks(chunks_to_skip);
+        let mut download = client.iter_download(&downloadable).chunk_size(CHUNK_SIZE);
+
+        // Apply skip_chunks in safe increments to avoid i32 overflow
+        let mut remaining_skip = total_chunks_to_skip;
+        while remaining_skip > 0 {
+            let skip_now = remaining_skip.min(MAX_SAFE_SKIP as i64) as i32;
+            download = download.skip_chunks(skip_now);
+            remaining_skip -= skip_now as i64;
+        }
 
         let mut chunk_data = Vec::with_capacity(limit as usize);
         let mut remaining = limit as usize;
         let mut is_first_chunk = true;
+        let mut consecutive_errors = 0;
 
         while remaining > 0 {
-            match download.next().await {
-                Ok(Some(bytes)) => {
+            // Apply timeout to prevent indefinite hangs
+            let chunk_result = timeout(CHUNK_TIMEOUT, download.next()).await;
+
+            match chunk_result {
+                Ok(Ok(Some(bytes))) => {
+                    consecutive_errors = 0; // Reset error counter on success
+
                     // For the first chunk, skip to the correct offset within the chunk
                     let start = if is_first_chunk { offset_in_chunk } else { 0 };
                     is_first_chunk = false;
@@ -524,16 +597,59 @@ impl TelegramClient {
                     chunk_data.extend_from_slice(&available[..to_take]);
                     remaining -= to_take;
                 }
-                Ok(None) => break, // End of file
-                Err(e) => return Err(format!("Download error: {}", e)),
+                Ok(Ok(None)) => {
+                    // End of file reached
+                    break;
+                }
+                Ok(Err(e)) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors >= MAX_RETRIES {
+                        error!(
+                            "Download error after {} retries at offset {}: {}",
+                            MAX_RETRIES, offset, e
+                        );
+                        return Err(format!("Download error: {}", e));
+                    }
+                    warn!(
+                        "Transient download error (retry {}): {}",
+                        consecutive_errors, e
+                    );
+                    // Brief pause before retry
+                    tokio::time::sleep(Duration::from_millis(100 * consecutive_errors as u64))
+                        .await;
+                    continue;
+                }
+                Err(_timeout_err) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors >= MAX_RETRIES {
+                        error!(
+                            "Chunk download timed out after {} attempts at offset {}",
+                            MAX_RETRIES, offset
+                        );
+                        return Err("Chunk download timed out".to_string());
+                    }
+                    warn!(
+                        "Chunk download timeout (retry {}/{}), continuing...",
+                        consecutive_errors, MAX_RETRIES
+                    );
+                    // Brief pause before retry
+                    tokio::time::sleep(Duration::from_millis(100 * consecutive_errors as u64))
+                        .await;
+                    continue;
+                }
             }
         }
 
-        info!(
-            "Streamed {} bytes for message {}",
-            chunk_data.len(),
-            message_id
-        );
+        // Only log completion for successful non-empty chunks
+        if !chunk_data.is_empty() && offset % (CHUNK_SIZE as i64 * 10) == 0 {
+            info!(
+                "Streamed {} bytes for message {} at offset {}",
+                chunk_data.len(),
+                message_id,
+                offset
+            );
+        }
+
         Ok(chunk_data)
     }
 
