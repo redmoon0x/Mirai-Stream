@@ -15,9 +15,127 @@ const BACKEND_URL = 'http://127.0.0.1:8765';
 // ===========================================
 
 let mediaFiles = [];
-let movieCache = new Map();
 let isLoading = false;
 let lastMessageId = 0;
+
+// ===========================================
+// OPTIMIZED MOVIE CACHE WITH TTL
+// ===========================================
+
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL
+const movieCache = new Map();
+
+// Request deduplication for in-flight movie info requests
+const pendingMovieRequests = new Map();
+
+// ===========================================
+// LAZY LOADING WITH INTERSECTION OBSERVER
+// ===========================================
+
+const imageObserver = new IntersectionObserver((entries, observer) => {
+    entries.forEach(entry => {
+        if (entry.isIntersecting) {
+            const img = entry.target;
+            if (img.dataset.src) {
+                img.src = img.dataset.src;
+                img.removeAttribute('data-src');
+            }
+            observer.unobserve(img);
+        }
+    });
+}, {
+    rootMargin: '100px',
+    threshold: 0.1
+});
+
+/**
+ * Get from cache with TTL check
+ */
+function getCacheItem(key) {
+    const item = movieCache.get(key);
+    if (!item) return null;
+
+    // Check if expired
+    if (Date.now() - item.timestamp > CACHE_TTL_MS) {
+        movieCache.delete(key);
+        return null;
+    }
+    return item.data;
+}
+
+/**
+ * Set cache item with timestamp
+ */
+function setCacheItem(key, data) {
+    movieCache.set(key, {
+        data,
+        timestamp: Date.now()
+    });
+}
+
+/**
+ * Clear expired cache entries (called periodically)
+ */
+function cleanExpiredCache() {
+    const now = Date.now();
+    for (const [key, item] of movieCache.entries()) {
+        if (now - item.timestamp > CACHE_TTL_MS) {
+            movieCache.delete(key);
+        }
+    }
+}
+
+// Clean cache every 10 minutes
+setInterval(cleanExpiredCache, 10 * 60 * 1000);
+
+// ===========================================
+// ADAPTIVE STREAMING - Network Quality Detection
+// ===========================================
+
+let estimatedNetworkQuality = 'auto'; // low, medium, high, auto
+let lastDownloadSpeed = 0; // bytes per second
+
+/**
+ * Estimate network quality using Navigator.connection API or download speed tracking
+ * Returns: 'low', 'medium', 'high'
+ */
+function getNetworkQuality() {
+    // Try Navigator.connection API (available in some browsers)
+    if (navigator.connection) {
+        const conn = navigator.connection;
+        const effectiveType = conn.effectiveType; // '4g', '3g', '2g', 'slow-2g'
+        const downlink = conn.downlink; // Mbps estimate
+
+        if (effectiveType === '4g' && downlink >= 5) {
+            return 'high';  // Fast connection: 1MB chunks
+        } else if (effectiveType === '4g' || effectiveType === '3g') {
+            return 'medium'; // Moderate connection: 512KB chunks
+        } else {
+            return 'low';  // Slow connection: 256KB chunks
+        }
+    }
+
+    // Fallback: use tracked download speed if available
+    if (lastDownloadSpeed > 0) {
+        const mbps = (lastDownloadSpeed * 8) / (1024 * 1024);
+        if (mbps >= 10) return 'high';
+        if (mbps >= 2) return 'medium';
+        return 'low';
+    }
+
+    // Default to medium (balanced)
+    return 'medium';
+}
+
+/**
+ * Build stream URL with quality parameter
+ */
+function buildStreamUrl(messageId, sourceId = null) {
+    const quality = getNetworkQuality();
+    const sourceParam = sourceId ? `&source=${sourceId}` : '';
+    return `${BACKEND_URL}/stream/${messageId}?quality=${quality}${sourceParam}`;
+}
+
 let hasMoreFiles = true;
 let currentSort = 'date-desc';
 let currentMessageId = null;
@@ -29,7 +147,7 @@ let progressSaveTimer = null;
 let currentFileName = null;  // Track current playing file name
 
 // Source Management State
-let sourcesConfig = { version: 1, sources: [], active_source_id: 'me' };
+let sourcesConfig = { version: 1, sources: [{ id: 'me', source_type: 'saved', name: 'Saved Messages', is_default: true }], active_source_id: 'me' };
 let activeSourceId = 'me';
 let heroRotationInterval = null;
 const HERO_ROTATION_DELAY = 8000;
@@ -42,7 +160,6 @@ const elements = {
     // Auth
     authScreen: document.getElementById('auth-screen'),
     mainScreen: document.getElementById('main-screen'),
-    playerScreen: document.getElementById('player-screen'),
     statusIndicator: document.getElementById('status-indicator'),
     logoutBtn: document.getElementById('logout-btn'),
 
@@ -87,13 +204,6 @@ const elements = {
     actionRow: document.getElementById('action-movies-row'),
     allMoviesSection: document.getElementById('all-movies-section'),
 
-    // Player screen
-    playerTitle: document.getElementById('player-title'),
-    playerBack: document.getElementById('player-back'),
-    videoPlayer: document.getElementById('video-player'),
-    playVlc: document.getElementById('play-vlc'),
-    playMpv: document.getElementById('play-mpv'),
-    copyUrl: document.getElementById('copy-url'),
 
     // Theme
     themeToggle: document.getElementById('theme-toggle'),
@@ -121,14 +231,42 @@ const elements = {
 
     // Views
     searchView: document.getElementById('search-view'),
+    searchSectionTitle: document.getElementById('search-section-title'),
+    searchResults: document.getElementById('search-results'),
+    searchEmpty: document.getElementById('search-empty'),
     allMoviesSection: document.getElementById('all-movies-section'),
 
-    // Add Source Modal
+    // Sources Page
+    sourcesView: document.getElementById('sources-view'),
+    mySourcesGrid: document.getElementById('my-sources-grid'),
+    sourcesEmpty: document.getElementById('sources-empty'),
+    discoverSourcesBtn: document.getElementById('discover-sources-btn'),
+    discoverSourcesBtn: document.getElementById('discover-sources-btn'),
+    discoverSourcesGrid: document.getElementById('discover-sources-grid'),
+    discoverSourcesLoading: document.getElementById('discover-sources-loading'),
+    discoverSearchInput: document.getElementById('discover-search-input'),
+
+    // Source Movies View
+    sourceMoviesView: document.getElementById('source-movies-view'),
+    sourceMoviesBack: document.getElementById('source-movies-back'),
+    sourceMoviesTitle: document.getElementById('source-movies-title'),
+    sourceMoviesLoading: document.getElementById('source-movies-loading'),
+    sourceMoviesGrid: document.getElementById('source-movies-grid'),
+
     addSourceModal: document.getElementById('add-source-modal'),
     closeSourceModal: document.getElementById('close-source-modal'),
     sourceSearchInput: document.getElementById('source-search-input'),
     sourceSearchResults: document.getElementById('source-search-results'),
     currentSourcesList: document.getElementById('current-sources-list'),
+
+    // Settings
+    settingsView: document.getElementById('settings-view'),
+    settingsBtn: document.getElementById('settings-btn'),
+    settingsUserAvatar: document.getElementById('settings-user-avatar'),
+    settingsUserName: document.getElementById('settings-user-name'),
+    themeToggleCheckbox: document.getElementById('theme-toggle-checkbox'),
+    sidebarUserInitials: document.getElementById('sidebar-user-initials'),
+    sidebarUser: document.getElementById('sidebar-user'),
 };
 
 // ===========================================
@@ -138,6 +276,353 @@ const elements = {
 // Stream URL remains HTTP for video players
 const STREAM_BASE_URL = 'http://127.0.0.1:8765';
 const { invoke } = window.__TAURI__.core;
+
+// ===========================================
+// EMBEDDED PLAYER API (libmpv via Rust)
+// ===========================================
+
+/**
+ * EmbeddedPlayer - JavaScript wrapper for Rust libmpv player
+ * Provides full codec support (HEVC, MKV, multi-audio, etc.)
+ */
+const EmbeddedPlayer = {
+    isActive: false,
+    pollTimer: null,
+    stateUpdateCallback: null,
+
+    /**
+     * Initialize the embedded player
+     */
+    async init() {
+        try {
+            await invoke('player_init');
+            console.log('[EmbeddedPlayer] Initialized');
+            return true;
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Init failed:', e);
+            return false;
+        }
+    },
+
+    /**
+     * Play a URL in the embedded player
+     */
+    async play(url) {
+        try {
+            this.isActive = true;
+            await invoke('player_play', { url });
+            console.log('[EmbeddedPlayer] Playing:', url);
+            this.startStatePolling();
+            return true;
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Play failed:', e);
+            this.isActive = false;
+            return false;
+        }
+    },
+
+    /**
+     * Toggle play/pause
+     */
+    async togglePause() {
+        try {
+            const isPaused = await invoke('player_toggle_pause');
+            return isPaused;
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Toggle pause failed:', e);
+            return null;
+        }
+    },
+
+    /**
+     * Seek to absolute position (seconds)
+     */
+    async seek(position) {
+        try {
+            await invoke('player_seek', { position });
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Seek failed:', e);
+        }
+    },
+
+    /**
+     * Seek relative (forward/backward by seconds)
+     */
+    async seekRelative(offset) {
+        try {
+            await invoke('player_seek_relative', { offset });
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Seek relative failed:', e);
+        }
+    },
+
+    /**
+     * Set volume (0-100)
+     */
+    async setVolume(volume) {
+        try {
+            await invoke('player_set_volume', { volume });
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Set volume failed:', e);
+        }
+    },
+
+    /**
+     * Toggle mute
+     */
+    async toggleMute() {
+        try {
+            const isMuted = await invoke('player_toggle_mute');
+            return isMuted;
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Toggle mute failed:', e);
+            return null;
+        }
+    },
+
+    /**
+     * Set playback speed
+     */
+    async setSpeed(speed) {
+        try {
+            await invoke('player_set_speed', { speed });
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Set speed failed:', e);
+        }
+    },
+
+    /**
+     * Get available audio tracks
+     * Returns: Array of { id, title, lang, codec, selected }
+     */
+    async getAudioTracks() {
+        try {
+            return await invoke('player_get_audio_tracks');
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Get audio tracks failed:', e);
+            return [];
+        }
+    },
+
+    /**
+     * Set audio track by ID
+     */
+    async setAudioTrack(trackId) {
+        try {
+            await invoke('player_set_audio_track', { trackId });
+            console.log('[EmbeddedPlayer] Set audio track:', trackId);
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Set audio track failed:', e);
+        }
+    },
+
+    /**
+     * Get available subtitle tracks
+     */
+    async getSubtitleTracks() {
+        try {
+            return await invoke('player_get_subtitle_tracks');
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Get subtitle tracks failed:', e);
+            return [];
+        }
+    },
+
+    /**
+     * Set subtitle track (null to disable)
+     */
+    async setSubtitleTrack(trackId) {
+        try {
+            await invoke('player_set_subtitle_track', { trackId });
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Set subtitle track failed:', e);
+        }
+    },
+
+    /**
+     * Get current player state
+     */
+    async getState() {
+        try {
+            return await invoke('player_get_state');
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Get state failed:', e);
+            return null;
+        }
+    },
+
+    /**
+     * Stop playback
+     */
+    async stop() {
+        try {
+            this.stopStatePolling();
+            this.isActive = false;
+            await invoke('player_stop');
+            console.log('[EmbeddedPlayer] Stopped');
+        } catch (e) {
+            console.error('[EmbeddedPlayer] Stop failed:', e);
+        }
+    },
+
+    /**
+     * Start polling for player state updates
+     */
+    startStatePolling() {
+        if (this.pollTimer) return;
+        this.pollTimer = setInterval(async () => {
+            if (!this.isActive) {
+                this.stopStatePolling();
+                return;
+            }
+            const state = await this.getState();
+            if (state && this.stateUpdateCallback) {
+                this.stateUpdateCallback(state);
+            }
+        }, 500);
+    },
+
+    /**
+     * Stop state polling
+     */
+    stopStatePolling() {
+        if (this.pollTimer) {
+            clearInterval(this.pollTimer);
+            this.pollTimer = null;
+        }
+    },
+
+    /**
+     * Set callback for state updates
+     */
+    onStateUpdate(callback) {
+        this.stateUpdateCallback = callback;
+    },
+
+    /**
+     * Check if file format is likely unsupported by browser
+     */
+    isLikelyUnsupportedByBrowser(filename) {
+        if (!filename) return false;
+        const lowerName = filename.toLowerCase();
+        const unsupportedPatterns = [
+            'h.265', 'h265', 'hevc', 'x265',
+            'h.266', 'h266', 'vvc',
+            '.mkv',
+            'av1',
+            '10bit', '10-bit',
+            'dts', 'truehd', 'atmos'
+        ];
+        return unsupportedPatterns.some(pattern => lowerName.includes(pattern));
+    }
+};
+
+// ===========================================
+// OPTIMIZATION UTILITIES
+// ===========================================
+
+/**
+ * Debounce function - prevents excessive function calls
+ * @param {Function} func - Function to debounce
+ * @param {number} wait - Wait time in ms
+ * @returns {Function} Debounced function
+ */
+function debounce(func, wait) {
+    let timeout;
+    return function executedFunction(...args) {
+        const later = () => {
+            clearTimeout(timeout);
+            func(...args);
+        };
+        clearTimeout(timeout);
+        timeout = setTimeout(later, wait);
+    };
+}
+
+/**
+ * Throttle function - limits function calls to once per interval
+ * @param {Function} func - Function to throttle
+ * @param {number} limit - Limit in ms
+ * @returns {Function} Throttled function
+ */
+function throttle(func, limit) {
+    let inThrottle;
+    return function (...args) {
+        if (!inThrottle) {
+            func.apply(this, args);
+            inThrottle = true;
+            setTimeout(() => inThrottle = false, limit);
+        }
+    };
+}
+
+/**
+ * Batch fetch movie info for multiple files concurrently
+ * Uses Promise.allSettled for resilient parallel fetching
+ * @param {Array} files - Array of file objects
+ * @param {number} batchSize - Number of concurrent requests (default 5)
+ * @returns {Map} Map of filename -> movieData
+ */
+async function batchFetchMovieInfo(files, batchSize = 5) {
+    const results = new Map();
+
+    // Process in batches to avoid overwhelming the API
+    for (let i = 0; i < files.length; i += batchSize) {
+        const batch = files.slice(i, i + batchSize);
+        const promises = batch.map(file =>
+            searchMovieInfo(file.file_name)
+                .then(data => ({ file, data, success: true }))
+                .catch(() => ({ file, data: null, success: false }))
+        );
+
+        const batchResults = await Promise.allSettled(promises);
+
+        for (const result of batchResults) {
+            if (result.status === 'fulfilled') {
+                results.set(result.value.file.file_name, result.value.data);
+            }
+        }
+
+        // Small delay between batches to be nice to APIs
+        if (i + batchSize < files.length) {
+            await new Promise(r => setTimeout(r, 100));
+        }
+    }
+
+    return results;
+}
+
+// Track active intervals for cleanup
+const activeIntervals = new Set();
+const activeEventListeners = [];
+
+/**
+ * Register an interval for cleanup tracking
+ */
+function registerInterval(intervalId) {
+    activeIntervals.add(intervalId);
+    return intervalId;
+}
+
+/**
+ * Clear a tracked interval
+ */
+function clearTrackedInterval(intervalId) {
+    if (intervalId) {
+        clearInterval(intervalId);
+        activeIntervals.delete(intervalId);
+    }
+}
+
+/**
+ * Cleanup all tracked intervals (called on view switch)
+ */
+function cleanupIntervals() {
+    for (const id of activeIntervals) {
+        clearInterval(id);
+    }
+    activeIntervals.clear();
+}
 
 // ===========================================
 // UTILITY FUNCTIONS
@@ -209,12 +694,9 @@ function setTheme(theme) {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('mirai-theme', theme);
 
-    if (theme === 'light') {
-        elements.themeIconDark.style.display = 'none';
-        elements.themeIconLight.style.display = 'block';
-    } else {
-        elements.themeIconDark.style.display = 'block';
-        elements.themeIconLight.style.display = 'none';
+    // Update settings checkbox if it exists
+    if (elements.themeToggleCheckbox) {
+        elements.themeToggleCheckbox.checked = (theme === 'dark');
     }
 }
 
@@ -222,6 +704,23 @@ function toggleTheme() {
     const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
     const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
     setTheme(newTheme);
+}
+
+function switchToSettingsView() {
+    // Remove active from all sidebar items
+    elements.sidebarItems.forEach(i => i.classList.remove('active'));
+
+    // Hide all views
+    if (elements.searchView) elements.searchView.style.display = 'none';
+    if (elements.sourcesView) elements.sourcesView.style.display = 'none';
+    if (elements.heroBanner) elements.heroBanner.style.display = 'none';
+    if (elements.continueWatchingSection) elements.continueWatchingSection.style.display = 'none';
+    if (elements.allMoviesSection) elements.allMoviesSection.style.display = 'none';
+    const latestSection = document.getElementById('latest-releases-section');
+    if (latestSection) latestSection.style.display = 'none';
+
+    // Show settings view
+    if (elements.settingsView) elements.settingsView.style.display = 'block';
 }
 
 // ===========================================
@@ -385,6 +884,9 @@ async function renderContinueWatching() {
         const file = mediaFiles.find(f => f.message_id === item.messageId);
         const movieData = await searchMovieInfo(item.file_name);
         const posterUrl = file ? getPosterUrl(movieData, file) : (movieData?.Poster !== 'N/A' ? movieData?.Poster : null);
+        const thumbUrl = file?.has_thumb ?
+            `${BACKEND_URL}/thumb/${file.message_id}${file.sourceId && file.sourceId !== 'me' ? `?source=${file.sourceId}` : ''}`
+            : null;
 
         if (posterUrl) {
             const placeholder = card.querySelector('.continue-card__placeholder');
@@ -394,7 +896,15 @@ async function renderContinueWatching() {
                 img.src = posterUrl;
                 img.alt = movieData?.Title || item.file_name;
                 img.loading = 'lazy';
-                img.onerror = () => { img.style.display = 'none'; };
+                img.onerror = () => {
+                    img.onerror = null;
+                    // Fallback to Telegram thumbnail
+                    if (thumbUrl && img.src !== thumbUrl) {
+                        img.src = thumbUrl;
+                    } else {
+                        img.style.display = 'none';
+                    }
+                };
                 placeholder.replaceWith(img);
             }
         }
@@ -432,6 +942,22 @@ async function loadSources() {
         }
     } catch (error) {
         console.error('Failed to load sources:', error);
+    }
+
+    // Ensure there's always at least the default "Saved Messages" source
+    if (!sourcesConfig.sources || sourcesConfig.sources.length === 0) {
+        console.log('No sources found, adding default Saved Messages source');
+        sourcesConfig = {
+            version: 1,
+            sources: [{
+                id: 'me',
+                source_type: 'saved',
+                name: 'Saved Messages',
+                is_default: true
+            }],
+            active_source_id: 'me'
+        };
+        activeSourceId = 'me';
     }
 }
 
@@ -519,7 +1045,10 @@ async function loadAllMedia() {
         // Sort by most recent (assuming higher message_id = newer)
         allFiles.sort((a, b) => b.message_id - a.message_id);
 
-        mediaFiles = allFiles;
+        // Use new improved deduplication with series support and quality comparison
+        const deduplicatedFiles = deduplicateMediaFiles(allFiles);
+
+        mediaFiles = deduplicatedFiles;
         hasMoreFiles = false; // For simplicity, no pagination when loading all
 
         renderMovieGrid();
@@ -645,6 +1174,366 @@ function renderCurrentSourcesList() {
 }
 
 /**
+ * Get icon SVG for source type
+ */
+function getSourceIcon(sourceType) {
+    switch (sourceType?.toLowerCase()) {
+        case 'group':
+            return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+                <circle cx="9" cy="7" r="4"/>
+                <path d="M23 21v-2a4 4 0 0 0-3-3.87"/>
+                <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+            </svg>`;
+        case 'channel':
+            return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
+            </svg>`;
+        case 'bot':
+            return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="11" width="18" height="10" rx="2"/>
+                <circle cx="12" cy="5" r="2"/>
+                <path d="M12 7v4"/>
+                <line x1="8" y1="16" x2="8" y2="16"/>
+                <line x1="16" y1="16" x2="16" y2="16"/>
+            </svg>`;
+        case 'user':
+        case 'contact':
+            return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+                <circle cx="12" cy="7" r="4"/>
+            </svg>`;
+        default:
+            return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+            </svg>`;
+    }
+}
+
+/**
+ * Render Sources Page with grid of sources
+ */
+function renderSourcesPage() {
+    const grid = elements.mySourcesGrid;
+    const emptyState = elements.sourcesEmpty;
+
+    console.log('renderSourcesPage called', { grid, emptyState, sourcesConfig });
+
+    if (!grid) {
+        console.error('mySourcesGrid not found');
+        return;
+    }
+
+    // Ensure sources is an array
+    const sources = sourcesConfig?.sources || [];
+    console.log('Sources:', sources);
+
+    // Check if only default source exists
+    const hasOnlyDefault = sources.length === 1 && sources[0]?.is_default;
+    const hasNoSources = sources.length === 0;
+
+    // Show empty state if no sources at all
+    if (hasNoSources) {
+        console.log('No sources - showing empty state');
+        grid.innerHTML = '';
+        if (emptyState) emptyState.style.display = 'flex';
+        return;
+    }
+
+    if (emptyState) emptyState.style.display = 'none';
+
+    // Build HTML with info banner if only default source
+    let html = '';
+
+    if (hasOnlyDefault) {
+        html += `
+            <div class="sources-info-banner">
+                <div class="sources-info-banner__icon">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="24" height="24">
+                        <circle cx="12" cy="12" r="10"/>
+                        <line x1="12" y1="16" x2="12" y2="12"/>
+                        <line x1="12" y1="8" x2="12.01" y2="8"/>
+                    </svg>
+                </div>
+                <div class="sources-info-banner__text">
+                    <strong>Add more sources!</strong>
+                    <span>Search for Telegram groups, channels, or contacts with movies below to add them as media sources.</span>
+                </div>
+            </div>
+        `;
+    }
+
+    // Show all sources
+    html += sources.map(source => `
+        <div class="source-card" data-source-id="${source.id}" data-source-name="${escapeHtml(source.name)}">
+            <div class="source-card__gradient"></div>
+            <div class="source-card__content">
+                <div class="source-card__icon">
+                    ${getSourceIcon(source.source_type)}
+                </div>
+                <span class="source-card__name">${escapeHtml(source.name)}</span>
+                <span class="source-card__type">${source.source_type || 'Default'}</span>
+            </div>
+            ${!source.is_default ? `
+                <button class="source-card__remove" data-source-id="${source.id}" title="Remove source">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14">
+                        <line x1="18" y1="6" x2="6" y2="18"/>
+                        <line x1="6" y1="6" x2="18" y2="18"/>
+                    </svg>
+                </button>
+            ` : ''}
+        </div>
+    `).join('');
+
+    grid.innerHTML = html;
+
+    // Add click handlers for source cards
+    grid.querySelectorAll('.source-card').forEach(card => {
+        card.addEventListener('click', (e) => {
+            if (e.target.closest('.source-card__remove')) return;
+            const sourceId = card.dataset.sourceId;
+            const sourceName = card.dataset.sourceName;
+            browseSourceMovies(sourceId, sourceName);
+        });
+    });
+
+    // Add click handlers for remove buttons
+    grid.querySelectorAll('.source-card__remove').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const sourceId = btn.dataset.sourceId;
+            removeSource(sourceId);
+            renderSourcesPage(); // Refresh
+        });
+    });
+}
+
+/**
+ * Browse movies from a specific source (shows inline poster grid)
+ */
+async function browseSourceMovies(sourceId, sourceName) {
+    const sourcesContent = document.querySelector('.sources-page__content');
+    const moviesView = elements.sourceMoviesView;
+
+    if (!moviesView) return;
+
+    // Hide sources content, show movies view
+    if (sourcesContent) sourcesContent.style.display = 'none';
+    moviesView.style.display = 'block';
+
+    // Set title
+    elements.sourceMoviesTitle.textContent = sourceName;
+
+    // Show loading
+    elements.sourceMoviesLoading.style.display = 'flex';
+    elements.sourceMoviesGrid.innerHTML = '';
+
+    try {
+        // Fetch movies from this source
+        let files;
+        if (sourceId === 'me') {
+            files = await invoke('list_media', { offsetId: 0, limit: 50 });
+        } else {
+            files = await invoke('list_media_from_source', {
+                sourceId: sourceId,
+                offsetId: 0,
+                limit: 50
+            });
+        }
+
+        elements.sourceMoviesLoading.style.display = 'none';
+
+        if (!files || files.length === 0) {
+            elements.sourceMoviesGrid.innerHTML = `
+                <div style="grid-column: 1/-1; text-align: center; padding: 48px; color: var(--text-tertiary);">
+                    <p>No movies found in this source</p>
+                </div>
+            `;
+            return;
+        }
+
+        // Render skeleton cards first
+        elements.sourceMoviesGrid.innerHTML = files.map((file, i) => `
+            <div class="movie-poster-card movie-poster-card--skeleton" data-index="${i}">
+                <div class="movie-poster-card__placeholder">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                        <rect x="2" y="4" width="20" height="16" rx="2"/>
+                        <path d="M10 9l5 3-5 3V9z"/>
+                    </svg>
+                </div>
+            </div>
+        `).join('');
+
+        // Load posters progressively
+        for (let i = 0; i < files.length; i++) {
+            const file = files[i];
+            const card = elements.sourceMoviesGrid.querySelector(`[data-index="${i}"]`);
+            if (!card) continue;
+
+            const { title } = extractMovieTitle(file.file_name);
+            const movieData = await searchMovieInfo(file.file_name);
+            const posterUrl = getPosterUrl(movieData, file);
+            const thumbUrl = file?.has_thumb ?
+                `${BACKEND_URL}/thumb/${file.message_id}${sourceId && sourceId !== 'me' ? `?source=${sourceId}` : ''}`
+                : '';
+
+            // Store thumb URL in data attribute for fallback
+            card.dataset.thumbUrl = thumbUrl;
+            card.innerHTML = `
+                ${posterUrl ?
+                    `<img class="movie-poster-card__image" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; var t=this.parentElement.dataset.thumbUrl; if(t&&this.src!==t){this.src=t;}else{this.parentElement.classList.add('poster-error');}">` :
+                    `<div class="movie-poster-card__placeholder">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                            <rect x="2" y="4" width="20" height="16" rx="2"/>
+                            <path d="M10 9l5 3-5 3V9z"/>
+                        </svg>
+                    </div>`
+                }
+                <div class="movie-poster-card__overlay">
+                    <span class="movie-poster-card__title">${escapeHtml(title)}</span>
+                </div>
+            `;
+
+            card.dataset.messageId = file.message_id;
+            card.dataset.fileName = file.file_name;
+            card.classList.remove('movie-poster-card--skeleton');
+
+            // Add click handler to play
+            card.addEventListener('click', () => {
+                openPlayerScreen(file.message_id, file.file_name, sourceId);
+            });
+
+            // Batch to prevent freeze
+            if (i % 5 === 0) {
+                await new Promise(r => setTimeout(r, 50));
+            }
+        }
+
+    } catch (error) {
+        console.error('Error loading source movies:', error);
+        elements.sourceMoviesLoading.style.display = 'none';
+        elements.sourceMoviesGrid.innerHTML = `
+            <div style="grid-column: 1/-1; text-align: center; padding: 48px; color: var(--text-tertiary);">
+                <p>Failed to load movies from this source</p>
+            </div>
+        `;
+    }
+}
+
+/**
+ * Go back from source movies view to sources list
+ */
+function goBackToSourcesList() {
+    const sourcesContent = document.querySelector('.sources-page__content');
+    const moviesView = elements.sourceMoviesView;
+
+    if (moviesView) moviesView.style.display = 'none';
+    if (sourcesContent) sourcesContent.style.display = 'block';
+}
+
+/**
+ * Discover available sources from Telegram
+ */
+async function discoverSources() {
+    const loadingEl = elements.discoverSourcesLoading;
+    const gridEl = elements.discoverSourcesGrid;
+    const btn = elements.discoverSourcesBtn;
+
+    if (!gridEl) return;
+
+    // Show loading state
+    if (loadingEl) loadingEl.style.display = 'flex';
+    gridEl.innerHTML = '';
+    if (btn) btn.disabled = true;
+
+    // Get search query if any
+    const query = elements.discoverSearchInput ? elements.discoverSearchInput.value.trim() : '';
+
+    try {
+        let results = [];
+
+        if (query.length >= 2) {
+            // Search mode
+            console.log('Searching sources with query:', query);
+            results = await invoke('search_chats', { query });
+        } else {
+            // Discovery mode (default)
+            console.log('Discovering sources (default)');
+            results = await invoke('get_dialogs_with_media');
+        }
+
+        console.log('Discovered sources:', results);
+
+        if (loadingEl) loadingEl.style.display = 'none';
+
+        if (!results || results.length === 0) {
+            gridEl.innerHTML = '<p style="color: var(--text-tertiary); padding: 16px; text-align: center;">No additional sources found with video files.</p>';
+            return;
+        }
+
+        // Filter out sources already added
+        const existingIds = sourcesConfig.sources.map(s => s.id);
+        const newSources = results.filter(s => !existingIds.includes(s.id));
+
+        if (newSources.length === 0) {
+            gridEl.innerHTML = '<p style="color: var(--text-tertiary); padding: 16px; text-align: center;">All available sources have already been added!</p>';
+            return;
+        }
+
+        gridEl.innerHTML = newSources.map(source => `
+            <div class="source-card source-card--result" 
+                 data-source-id="${source.id}" 
+                 data-source-type="${source.source_type}" 
+                 data-source-name="${escapeHtml(source.name)}">
+                <div class="source-card__gradient"></div>
+                <div class="source-card__content">
+                    <div class="source-card__icon">
+                        ${getSourceIcon(source.source_type)}
+                    </div>
+                    <span class="source-card__name">${escapeHtml(source.name)}</span>
+                    <span class="source-card__type">${source.source_type || 'Source'}</span>
+                </div>
+            </div>
+        `).join('');
+
+        // Add click handlers to add sources
+        gridEl.querySelectorAll('.source-card--result').forEach(card => {
+            card.addEventListener('click', async () => {
+                const source = {
+                    id: card.dataset.sourceId,
+                    source_type: card.dataset.sourceType,
+                    name: card.dataset.sourceName,
+                    is_default: false
+                };
+                await addSource(source);
+                renderSourcesPage();
+                // Remove from discover grid
+                card.remove();
+            });
+        });
+
+    } catch (error) {
+        console.error('Discover sources error:', error);
+        if (loadingEl) loadingEl.style.display = 'none';
+        gridEl.innerHTML = '<p style="color: var(--text-tertiary); padding: 16px; text-align: center;">Failed to discover sources. Try again.</p>';
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+/**
+ * Handle discover search input (debounced)
+ */
+const handleDiscoverSearch = debounce(async () => {
+    discoverSources();
+}, 500);
+
+// Initialize search listener
+if (elements.discoverSearchInput) {
+    elements.discoverSearchInput.addEventListener('input', handleDiscoverSearch);
+}
+
+/**
  * Render Hero Banner with featured movie and thumbnails
  */
 let featuredMovieId = null;
@@ -722,7 +1611,7 @@ async function renderHeroThumbnails() {
 }
 
 /**
- * Start/Reset hero auto-rotation
+ * Start/Reset hero auto-rotation (with cleanup tracking)
  */
 function startHeroRotation() {
     stopHeroRotation();
@@ -745,11 +1634,14 @@ function startHeroRotation() {
             selectHeroMovie(messageId, fileName);
         }
     }, HERO_ROTATION_DELAY);
+
+    // Register for cleanup tracking
+    registerInterval(heroRotationInterval);
 }
 
 function stopHeroRotation() {
     if (heroRotationInterval) {
-        clearInterval(heroRotationInterval);
+        clearTrackedInterval(heroRotationInterval);
         heroRotationInterval = null;
     }
 }
@@ -763,12 +1655,22 @@ async function loadThumbPoster(file) {
 
     const movieData = await searchMovieInfo(file.file_name);
     const posterUrl = getPosterUrl(movieData, file);
+    const thumbUrl = file?.has_thumb ?
+        `${BACKEND_URL}/thumb/${file.message_id}${file.sourceId && file.sourceId !== 'me' ? `?source=${file.sourceId}` : ''}`
+        : null;
 
     if (posterUrl) {
         const img = document.createElement('img');
         img.src = posterUrl;
         img.alt = movieData?.Title || file.file_name;
         img.loading = 'lazy';
+        img.onerror = () => {
+            img.onerror = null;
+            // Fallback to Telegram thumbnail
+            if (thumbUrl && img.src !== thumbUrl) {
+                img.src = thumbUrl;
+            }
+        };
         thumb.appendChild(img);
     }
 }
@@ -953,7 +1855,6 @@ async function onAuthReady() {
     updateStatus('online', 'Connected');
     elements.authScreen.style.display = 'none';
     elements.mainScreen.style.display = 'flex';
-    elements.logoutBtn.style.display = 'block';
 
     // Load sources from Telegram
     await loadSources();
@@ -961,8 +1862,8 @@ async function onAuthReady() {
     // Load watch progress from Telegram
     await loadWatchProgress();
 
-    // Load media files from all sources
-    await loadMediaFiles(false);
+    // Load media files from ALL sources combined
+    await loadAllMedia();
 
     // Render Continue Watching
     renderContinueWatching();
@@ -974,21 +1875,35 @@ async function loadUserProfile() {
     try {
         const user = await invoke('get_user_me');
         if (user) {
-            const username = user.username || 'User';
-            elements.userName.textContent = username;
-            elements.userProfile.style.display = 'flex';
+            const username = user.username || user.first_name || 'User';
+            const firstName = user.first_name || username;
+            const lastName = user.last_name || '';
 
-            // Hide photo element, show initials
-            elements.userPhoto.style.display = 'none';
-
-            // Create initials element if it doesn't exist
-            let initialsEl = elements.userProfile.querySelector('.user-initials');
-            if (!initialsEl) {
-                initialsEl = document.createElement('div');
-                initialsEl.className = 'user-initials';
-                elements.userProfile.insertBefore(initialsEl, elements.userName);
+            // Generate two-letter initials
+            let initials = '';
+            if (firstName && lastName) {
+                initials = (firstName.charAt(0) + lastName.charAt(0)).toUpperCase();
+            } else if (firstName) {
+                // Use first two letters of first name if no last name
+                initials = firstName.substring(0, 2).toUpperCase();
+            } else {
+                initials = 'US';
             }
-            initialsEl.textContent = username.charAt(0).toUpperCase();
+
+            // Update sidebar avatar with two-letter initials
+            if (elements.sidebarUserInitials) {
+                elements.sidebarUserInitials.textContent = initials;
+            }
+
+            // Update settings page user info
+            if (elements.settingsUserAvatar) {
+                elements.settingsUserAvatar.textContent = initials;
+            }
+            if (elements.settingsUserName) {
+                elements.settingsUserName.textContent = firstName + (lastName ? ' ' + lastName : '');
+            }
+
+            console.log('User profile loaded:', username, 'Initials:', initials);
         }
     } catch (e) {
         console.error('Failed to load user profile:', e);
@@ -1085,23 +2000,69 @@ async function searchFiles(query) {
 // PLAYER SCREEN
 // ===========================================
 
-async function openPlayerScreen(messageId, fileName) {
+async function openPlayerScreen(messageId, fileName, sourceIdOverride = null) {
     currentMessageId = messageId;
+    currentFileName = fileName;
 
     // Direct stream URL
-    currentStreamUrl = `${STREAM_BASE_URL}/stream/${messageId}`;
+    let streamUrl = `${STREAM_BASE_URL}/stream/${messageId}`;
 
-    elements.playerTitle.textContent = fileName;
-    elements.videoPlayer.src = currentStreamUrl;
+    // Debug: Log what we're working with
+    console.log('[Player] Opening file:', {
+        messageId,
+        fileName,
+        sourceIdOverride,
+        activeSourceId,
+        mediaFilesCount: mediaFiles.length
+    });
 
-    elements.mainScreen.style.display = 'none';
-    elements.playerScreen.style.display = 'flex';
+    // Add source param if we know the source
+    // Priority: sourceIdOverride > activeSourceId > file.sourceId
+    let finalSourceId = null;
 
-    setupAudioTrackDetection();
-    elements.videoPlayer.play().catch(() => { });
+    if (sourceIdOverride && sourceIdOverride !== 'me') {
+        finalSourceId = sourceIdOverride;
+        console.log('[Player] Using sourceIdOverride:', sourceIdOverride);
+    } else if (activeSourceId && activeSourceId !== 'me') {
+        finalSourceId = activeSourceId;
+        console.log('[Player] Using activeSourceId:', activeSourceId);
+    } else {
+        // Try to find file to get sourceId
+        const file = mediaFiles.find(f => f.message_id === messageId);
+        console.log('[Player] Found file in mediaFiles:', file);
+
+        if (file && file.sourceId && file.sourceId !== 'me') {
+            finalSourceId = file.sourceId;
+            console.log('[Player] Using file.sourceId:', file.sourceId);
+        } else if (file) {
+            console.log('[Player] File found but no sourceId or sourceId is "me"');
+        } else {
+            console.warn('[Player] File not found in mediaFiles array! Message ID:', messageId);
+        }
+    }
+
+    if (finalSourceId) {
+        streamUrl += `?source=${finalSourceId}`;
+        console.log('[Player] Added source parameter:', finalSourceId);
+    }
+
+    currentStreamUrl = streamUrl;
+
+    console.log('[Player] Final stream URL:', streamUrl);
+    console.log('[Player] Opening in VLC:', fileName);
+
+    try {
+        await invoke('open_in_player', { player: 'vlc', url: streamUrl });
+        console.log('[Player] VLC launched successfully');
+    } catch (e) {
+        console.error('[Player] Failed to open VLC:', e);
+        alert('VLC Media Player is not installed.\n\nPlease install VLC from: https://www.videolan.org/vlc/\n\nVLC is required for video playback with full codec support (HEVC, MKV, multi-audio, etc.)');
+    }
 }
 
-// ... Rest of player logic + openInVlc remains similar just without manual fetch calls where invoke is used
+
+
+
 
 
 // ===========================================
@@ -1159,35 +2120,6 @@ function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
     return div.innerHTML;
-}
-
-// ===========================================
-// THEME MANAGEMENT
-// ===========================================
-
-function initTheme() {
-    const savedTheme = localStorage.getItem('mirai-theme') || 'dark';
-    setTheme(savedTheme);
-}
-
-function setTheme(theme) {
-    document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem('mirai-theme', theme);
-
-    // Update icons
-    if (theme === 'light') {
-        elements.themeIconDark.style.display = 'none';
-        elements.themeIconLight.style.display = 'block';
-    } else {
-        elements.themeIconDark.style.display = 'block';
-        elements.themeIconLight.style.display = 'none';
-    }
-}
-
-function toggleTheme() {
-    const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
-    const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
-    setTheme(newTheme);
 }
 
 // ===========================================
@@ -1265,15 +2197,329 @@ function extractMovieTitle(filename) {
     return { title, year }; // Return extracted year too
 }
 
+// ===========================================
+// SERIES DETECTION & GROUPING
+// ===========================================
+
 /**
- * Search TMDB API (primary)
+ * Detect if a filename is a TV series episode
+ * Returns: { isSeries, showName, season, episode, title }
+ */
+function detectSeriesInfo(filename) {
+    // Common TV series patterns
+    const patterns = [
+        // S01E01, S1E1, S01E01-E03 (multi-episode)
+        {
+            regex: /^(.+?)[\s._-]+S(\d{1,2})E(\d{1,2})(?:-?E?(\d{1,2}))?/i,
+            handler: (match) => ({
+                showName: cleanShowName(match[1]),
+                season: parseInt(match[2]),
+                episode: parseInt(match[3]),
+                endEpisode: match[4] ? parseInt(match[4]) : null
+            })
+        },
+        // 1x01, 1x1
+        {
+            regex: /^(.+?)[\s._-]+(\d{1,2})x(\d{1,2})/i,
+            handler: (match) => ({
+                showName: cleanShowName(match[1]),
+                season: parseInt(match[2]),
+                episode: parseInt(match[3])
+            })
+        },
+        // Season 1 Episode 01
+        {
+            regex: /^(.+?)[\s._-]+Season[\s._-]?(\d{1,2})[\s._-]+Episode[\s._-]?(\d{1,2})/i,
+            handler: (match) => ({
+                showName: cleanShowName(match[1]),
+                season: parseInt(match[2]),
+                episode: parseInt(match[3])
+            })
+        },
+        // [1x01] format
+        {
+            regex: /^(.+?)[\s._-]*\[(\d{1,2})x(\d{1,2})\]/i,
+            handler: (match) => ({
+                showName: cleanShowName(match[1]),
+                season: parseInt(match[2]),
+                episode: parseInt(match[3])
+            })
+        },
+        // Episode 01 (when part of a series folder/context)
+        {
+            regex: /^(.+?)[\s._-]+(?:Ep?\.?|Episode)[\s._-]?(\d{1,3})/i,
+            handler: (match) => ({
+                showName: cleanShowName(match[1]),
+                season: 1, // Assume season 1 if not specified
+                episode: parseInt(match[2])
+            })
+        }
+    ];
+
+    for (const { regex, handler } of patterns) {
+        const match = filename.match(regex);
+        if (match) {
+            const info = handler(match);
+            return {
+                isSeries: true,
+                ...info,
+                originalName: filename
+            };
+        }
+    }
+
+    // Not a series
+    return {
+        isSeries: false,
+        showName: null,
+        season: null,
+        episode: null
+    };
+}
+
+/**
+ * Clean show name by removing special characters and extra spaces
+ */
+function cleanShowName(name) {
+    return name
+        .replace(/[._-]/g, ' ')  // Replace separators with spaces
+        .replace(/\s+/g, ' ')    // Collapse multiple spaces
+        .trim();
+}
+
+/**
+ * Group media files into movies and series
+ * @param {Array} mediaFiles - Array of media file objects
+ * @returns {{ movies: Array, series: Map<string, SeriesInfo> }}
+ */
+function groupMediaBySeries(mediaFiles) {
+    const movies = [];
+    const seriesMap = new Map(); // showName -> SeriesInfo
+
+    for (const file of mediaFiles) {
+        const seriesInfo = detectSeriesInfo(file.file_name);
+
+        if (seriesInfo.isSeries) {
+            const showName = seriesInfo.showName.toLowerCase();
+
+            // Initialize series entry if not exists
+            if (!seriesMap.has(showName)) {
+                seriesMap.set(showName, {
+                    name: seriesInfo.showName, // Original case
+                    nameKey: showName,          // Lowercase for lookup
+                    seasons: new Map(),         // season number -> episodes[]
+                    totalEpisodes: 0,
+                    files: [],
+                    sources: new Set(),
+                    qualities: new Set()
+                });
+            }
+
+            const show = seriesMap.get(showName);
+
+            // Add file to show's file list
+            show.files.push(file);
+            show.totalEpisodes++;
+
+            // Track source and quality
+            if (file.sourceId) show.sources.add(file.sourceId);
+            detectQuality(file.file_name).forEach(q => show.qualities.add(q));
+
+            // Initialize season if not exists
+            if (!show.seasons.has(seriesInfo.season)) {
+                show.seasons.set(seriesInfo.season, []);
+            }
+
+            // Add episode to season
+            show.seasons.get(seriesInfo.season).push({
+                ...file,
+                episode: seriesInfo.episode,
+                season: seriesInfo.season,
+                seriesInfo: seriesInfo
+            });
+        } else {
+            // It's a movie
+            movies.push(file);
+        }
+    }
+
+    // Post-processing: Sort episodes and detect season info
+    for (const [showName, show] of seriesMap) {
+        // Sort seasons
+        show.seasonsArray = Array.from(show.seasons.keys()).sort((a, b) => a - b);
+
+        // Sort episodes within each season
+        for (const [seasonNum, episodes] of show.seasons) {
+            episodes.sort((a, b) => a.episode - b.episode);
+        }
+
+        // Calculate total seasons
+        show.totalSeasons = show.seasons.size;
+
+        // Find latest episode (for "Continue Watching")
+        show.latestEpisode = findLatestEpisode(show);
+    }
+
+    return { movies, series: seriesMap };
+}
+
+/**
+ * Detect video quality from filename
+ */
+function detectQuality(filename) {
+    const qualities = [];
+    const lower = filename.toLowerCase();
+
+    if (lower.includes('2160') || lower.includes('4k') || lower.includes('uhd')) {
+        qualities.push('4K');
+    }
+    if (lower.includes('1080')) {
+        qualities.push('1080p');
+    }
+    if (lower.includes('720')) {
+        qualities.push('720p');
+    }
+    if (lower.includes('480')) {
+        qualities.push('480p');
+    }
+    if (lower.includes('hdr')) {
+        qualities.push('HDR');
+    }
+
+    return qualities;
+}
+
+/**
+ * Find the latest episode in a series (by message_id or date)
+ */
+function findLatestEpisode(show) {
+    let latest = null;
+    let latestId = 0;
+
+    for (const [seasonNum, episodes] of show.seasons) {
+        for (const episode of episodes) {
+            if (episode.message_id > latestId) {
+                latestId = episode.message_id;
+                latest = episode;
+            }
+        }
+    }
+
+    return latest;
+}
+
+/**
+ * Find next episode after given episode
+ */
+function findNextEpisode(show, currentSeason, currentEpisode) {
+    const season = show.seasons.get(currentSeason);
+    if (!season) return null;
+
+    // Try next episode in same season
+    const nextInSeason = season.find(ep => ep.episode === currentEpisode + 1);
+    if (nextInSeason) return nextInSeason;
+
+    // Try first episode of next season
+    const nextSeasonNum = currentSeason + 1;
+    const nextSeason = show.seasons.get(nextSeasonNum);
+    if (nextSeason && nextSeason.length > 0) {
+        return nextSeason[0]; // First episode of next season
+    }
+
+    return null; // No next episode (series finished)
+}
+
+/**
+ * IMPROVED DEDUPLICATION with series support
+ */
+function deduplicateMediaFiles(files) {
+    const seen = new Map();
+    const deduplicated = [];
+
+    for (const file of files) {
+        const seriesInfo = detectSeriesInfo(file.file_name);
+
+        let key;
+        if (seriesInfo.isSeries) {
+            // For series: use show name + season + episode
+            const showKey = seriesInfo.showName.toLowerCase().replace(/\s+/g, '');
+            key = `series_${showKey}_s${seriesInfo.season}e${seriesInfo.episode}`;
+        } else {
+            // For movies: use title + year
+            const { title, year } = extractMovieTitle(file.file_name);
+            const titleKey = title.toLowerCase().replace(/\s+/g, '');
+            key = `movie_${titleKey}_${year || 'unknown'}`;
+        }
+
+        // If duplicate found, keep the best quality version
+        if (seen.has(key)) {
+            const existing = seen.get(key);
+            const shouldReplace = compareFileQuality(file, existing);
+
+            if (shouldReplace) {
+                // Replace existing with better version
+                const index = deduplicated.indexOf(existing);
+                deduplicated[index] = file;
+                seen.set(key, file);
+            }
+            // Otherwise keep existing, skip this one
+        } else {
+            // New file, add it
+            seen.set(key, file);
+            deduplicated.push(file);
+        }
+    }
+
+    console.log(`Deduplication: ${files.length} files -> ${deduplicated.length} unique files`);
+    return deduplicated;
+}
+
+/**
+ * Compare two files to determine which is better quality
+ * Returns true if file1 is better than file2
+ */
+function compareFileQuality(file1, file2) {
+    // Priority 1: File size (larger = better quality, usually)
+    if (Math.abs(file1.file_size - file2.file_size) > file2.file_size * 0.1) {
+        return file1.file_size > file2.file_size;
+    }
+
+    // Priority 2: Resolution
+    const qualities1 = detectQuality(file1.file_name);
+    const qualities2 = detectQuality(file2.file_name);
+
+    const qualityOrder = { '4K': 4, '1080p': 3, '720p': 2, '480p': 1 };
+    const maxQuality1 = Math.max(...qualities1.map(q => qualityOrder[q] || 0));
+    const maxQuality2 = Math.max(...qualities2.map(q => qualityOrder[q] || 0));
+
+    if (maxQuality1 !== maxQuality2) {
+        return maxQuality1 > maxQuality2;
+    }
+
+    // Priority 3: Codec preference (HEVC/x265 > x264)
+    const hasHEVC1 = /h\.?265|hevc|x265/i.test(file1.file_name);
+    const hasHEVC2 = /h\.?265|hevc|x265/i.test(file2.file_name);
+
+    if (hasHEVC1 !== hasHEVC2) {
+        return hasHEVC1; // Prefer HEVC
+    }
+
+    // Default: keep newer file (higher message_id)
+    return file1.message_id > file2.message_id;
+}
+
+/**
+ * Search TMDB API (primary) - with TTL cache
  */
 async function searchTMDB(title, year = null) {
     if (!title) return null;
 
     const cacheKey = `tmdb_${title.toLowerCase()}_${year || ''}`;
-    if (movieCache.has(cacheKey)) {
-        return movieCache.get(cacheKey);
+
+    // Check TTL-based cache first
+    const cached = getCacheItem(cacheKey);
+    if (cached !== null) {
+        return cached;
     }
 
     try {
@@ -1294,13 +2540,15 @@ async function searchTMDB(title, year = null) {
                 Poster: movie.poster_path ? `${TMDB_IMAGE_BASE}${movie.poster_path}` : null,
                 Backdrop: movie.backdrop_path ? `${TMDB_BACKDROP_BASE}${movie.backdrop_path}` : null,
                 imdbRating: movie.vote_average?.toFixed(1),
-                Genre: '', // Would need another call to get genres
+                Genre: '',
                 source: 'tmdb'
             };
-            movieCache.set(cacheKey, result);
+            setCacheItem(cacheKey, result);
             return result;
         }
 
+        // Cache null results to avoid repeated API calls for unknown movies
+        setCacheItem(cacheKey, null);
         return null;
     } catch (error) {
         console.error('TMDB API error:', error);
@@ -1309,14 +2557,17 @@ async function searchTMDB(title, year = null) {
 }
 
 /**
- * Search OMDB API (fallback)
+ * Search OMDB API (fallback) - with TTL cache
  */
 async function searchOMDB(title) {
     if (!title) return null;
 
     const cacheKey = `omdb_${title.toLowerCase()}`;
-    if (movieCache.has(cacheKey)) {
-        return movieCache.get(cacheKey);
+
+    // Check TTL-based cache first
+    const cached = getCacheItem(cacheKey);
+    if (cached !== null) {
+        return cached;
     }
 
     try {
@@ -1327,7 +2578,7 @@ async function searchOMDB(title) {
 
         if (data.Response === 'True') {
             data.source = 'omdb';
-            movieCache.set(cacheKey, data);
+            setCacheItem(cacheKey, data);
             return data;
         }
 
@@ -1346,12 +2597,13 @@ async function searchOMDB(title) {
 
             if (detailData.Response === 'True') {
                 detailData.source = 'omdb';
-                movieCache.set(cacheKey, detailData);
+                setCacheItem(cacheKey, detailData);
                 return detailData;
             }
         }
 
-        movieCache.set(cacheKey, null);
+        // Cache null to avoid repeated lookups for unknown titles
+        setCacheItem(cacheKey, null);
         return null;
     } catch (error) {
         console.error('OMDB API error:', error);
@@ -1361,18 +2613,38 @@ async function searchOMDB(title) {
 
 /**
  * Search movie info - TMDB first, then OMDB fallback
+ * Includes request deduplication to prevent duplicate API calls
  */
 async function searchMovieInfo(filename) {
     const { title, year } = extractMovieTitle(filename);
     if (!title || title.length < 2) return null;
 
-    // Try TMDB first
-    let result = await searchTMDB(title, year);
-    if (result) return result;
+    const dedupeKey = `movie_${title.toLowerCase()}_${year || ''}`;
 
-    // Fallback to OMDB
-    result = await searchOMDB(title);
-    return result;
+    // Check if there's already an in-flight request for this movie
+    if (pendingMovieRequests.has(dedupeKey)) {
+        return pendingMovieRequests.get(dedupeKey);
+    }
+
+    // Create the promise and store it for deduplication
+    const fetchPromise = (async () => {
+        // Try TMDB first
+        let result = await searchTMDB(title, year);
+        if (result) return result;
+
+        // Fallback to OMDB
+        result = await searchOMDB(title);
+        return result;
+    })();
+
+    pendingMovieRequests.set(dedupeKey, fetchPromise);
+
+    try {
+        return await fetchPromise;
+    } finally {
+        // Clean up after request completes
+        pendingMovieRequests.delete(dedupeKey);
+    }
 }
 
 function getPosterUrl(movieData, file = null) {
@@ -1383,10 +2655,49 @@ function getPosterUrl(movieData, file = null) {
 
     // Priority 2: Telegram's own thumbnail (fallback)
     if (file?.has_thumb) {
-        return `${BACKEND_URL}/thumb/${file.message_id}`;
+        let url = `${BACKEND_URL}/thumb/${file.message_id}`;
+        if (file.sourceId && file.sourceId !== 'me') {
+            url += `?source=${file.sourceId}`;
+        }
+        return url;
     }
 
     return null;
+}
+
+/**
+ * Get Telegram thumbnail URL for a file (for fallback use)
+ */
+function getTelegramThumbUrl(file) {
+    if (file?.has_thumb) {
+        let url = `${BACKEND_URL}/thumb/${file.message_id}`;
+        if (file.sourceId && file.sourceId !== 'me') {
+            url += `?source=${file.sourceId}`;
+        }
+        return url;
+    }
+    return null;
+}
+
+/**
+ * Handle image load error - fallback to Telegram thumbnail
+ * @param {HTMLImageElement} img - The image element that failed to load
+ */
+function handlePosterError(img) {
+    const card = img.closest('.movie-card, .continue-card, .movie-poster-card');
+    if (!card) return;
+
+    const thumbUrl = card.dataset.thumbUrl;
+
+    // Try Telegram thumbnail as fallback
+    if (thumbUrl && img.src !== thumbUrl) {
+        img.src = thumbUrl;
+        return;
+    }
+
+    // If no fallback or fallback also failed, show placeholder
+    card.classList.add('poster-error');
+    img.style.display = 'none';
 }
 
 // ===========================================
@@ -1447,7 +2758,7 @@ function sortFiles(files, sortKey) {
 }
 
 // ===========================================
-// MOVIE GRID RENDERING
+// MOVIE GRID RENDERING (OPTIMIZED)
 // ===========================================
 
 async function renderMovieGrid() {
@@ -1470,47 +2781,164 @@ async function renderMovieGrid() {
         sorted.sort((a, b) => b.file_size - a.file_size);
     }
 
-    // 1. Render Latest Releases (Top 15) to Horizontal Row
+    // Group by series vs movies
+    const { movies, series } = groupMediaBySeries(sorted);
+    console.log(`Rendering: ${series.size} series, ${movies.length} movies`);
+
+    // 1. Render Latest Releases (Top 15 movies only) to Horizontal Row
     if (elements.latestReleasesRow) {
-        renderSectionRow(sorted.slice(0, 15), elements.latestReleasesRow);
+        renderSectionRowOptimized(movies.slice(0, 15), elements.latestReleasesRow);
     }
 
-    // 2. Render Main Grid (All Movies)
+    // 2. Render Main Grid with series and movies
     if (elements.movieGrid) {
-        elements.movieGrid.innerHTML = sorted.map((file, index) => `
-            <div class="movie-card movie-card--skeleton" data-index="${index}"></div>
-        `).join('');
+        // Render series cards first
+        const seriesCards = [];
+        for (const show of series.values()) {
+            seriesCards.push(await renderSeriesCard(show));
+        }
 
-        for (let i = 0; i < sorted.length; i++) {
-            const file = sorted[i];
-            const movieData = await searchMovieInfo(file.file_name);
+        // Render movie cards using existing function
+        const movieCardsHTML = [];
+        const movieInfoMap = await batchFetchMovieInfo(movies, 5);
 
-            updateMovieCard(file, movieData, i, elements.movieGrid, 'grid');
+        for (let i = 0; i < movies.length; i++) {
+            const file = movies[i];
+            const movieData = movieInfoMap.get(file.file_name) || null;
+            movieCardsHTML.push(renderMovieCardHTML(file, movieData));
 
-            // Batch rendering for grid to prevent freeze
-            if (i % 8 === 0) {
-                await new Promise(resolve => setTimeout(resolve, 50));
+            // Yield to UI thread every 20 cards to keep UI responsive
+            if (i % 20 === 0 && i > 0) {
+                await new Promise(resolve => requestAnimationFrame(resolve));
             }
         }
+
+        // Combine series + movies
+        elements.movieGrid.innerHTML = seriesCards.join('') + movieCardsHTML.join('');
+
+        // Attach series card click listeners
+        attachSeriesCardListeners(series);
     }
 }
 
 /**
- * Render a horizontal scrolling row of movies
+ * Render a horizontal scrolling row of movies (OPTIMIZED with batch fetch)
  */
-async function renderSectionRow(files, container) {
-    if (!container) return;
+async function renderSectionRowOptimized(files, container) {
+    if (!container || files.length === 0) return;
 
-    // Render Skeletons first
+    // Render Skeletons first for immediate feedback
     container.innerHTML = files.map((file, index) => `
         <div class="movie-card movie-card--skeleton" data-row-index="${index}"></div>
     `).join('');
 
-    // Update with data
+    // Batch fetch all movie info at once
+    const movieInfoMap = await batchFetchMovieInfo(files, 5);
+
+    // Update all cards with fetched data
+    for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const movieData = movieInfoMap.get(file.file_name) || null;
+        updateMovieCard(file, movieData, i, container, 'row');
+    }
+}
+
+/**
+ * Legacy render function for backwards compatibility
+ */
+async function renderSectionRow(files, container) {
+    return renderSectionRowOptimized(files, container);
+}
+
+/**
+ * Render search page grid with movies
+ */
+async function renderSearchGrid(files, sectionTitle = 'Trending') {
+    const grid = elements.searchResults;
+    const emptyState = elements.searchEmpty;
+    const titleEl = elements.searchSectionTitle;
+
+    if (!grid) return;
+
+    // Update section title
+    if (titleEl) {
+        titleEl.textContent = sectionTitle;
+    }
+
+    // Handle empty results
+    if (!files || files.length === 0) {
+        grid.innerHTML = '';
+        if (emptyState) emptyState.style.display = 'flex';
+        return;
+    }
+
+    if (emptyState) emptyState.style.display = 'none';
+
+    // Render skeleton cards first
+    grid.innerHTML = files.map((file, index) => `
+        <div class="movie-card movie-card--skeleton" data-search-index="${index}"></div>
+    `).join('');
+
+    // Populate movie cards with data
     for (let i = 0; i < files.length; i++) {
         const file = files[i];
         const movieData = await searchMovieInfo(file.file_name);
-        updateMovieCard(file, movieData, i, container, 'row');
+
+        const card = grid.querySelector(`[data-search-index="${i}"]`);
+        if (!card) continue;
+
+        const posterUrl = getPosterUrl(movieData, file);
+        const { title: extractedTitle } = extractMovieTitle(file.file_name);
+        const title = movieData?.Title || extractedTitle;
+        const year = movieData?.Year || '';
+        const rating = movieData?.imdbRating || '';
+
+        card.className = 'movie-card';
+        card.dataset.messageId = file.message_id;
+        card.dataset.fileName = file.file_name;
+        // Store file info for fallback
+        card.dataset.hasThumb = file?.has_thumb ? 'true' : 'false';
+        card.dataset.thumbUrl = file?.has_thumb ? `${BACKEND_URL}/thumb/${file.message_id}` : '';
+
+        card.innerHTML = `
+            ${posterUrl
+                ? `<img class="movie-card__poster" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; var t=this.parentElement.dataset.thumbUrl; if(t&&this.src!==t){this.src=t;}else{this.parentElement.classList.add('poster-error');}">`
+                : `<div class="movie-card__placeholder">
+                     <div class="movie-card__placeholder-icon">
+                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                         <rect x="2" y="4" width="20" height="16" rx="2"/>
+                         <path d="M2 8h20M2 12h20M7 4v16"/>
+                       </svg>
+                     </div>
+                     <span class="movie-card__placeholder-title">${escapeHtml(title)}</span>
+                   </div>`
+            }
+            <div class="movie-card__gradient"></div>
+            <div class="movie-card__info">
+                <h3 class="movie-card__title">${escapeHtml(title)}</h3>
+                <div class="movie-card__meta">
+                    ${year ? `<span>${year}</span>` : ''}
+                    ${rating && rating !== 'N/A' ? `<span>⭐ ${rating}</span>` : ''}
+                </div>
+            </div>
+            <div class="movie-card__play-overlay">
+                <div class="movie-card__play-icon">
+                    <svg viewBox="0 0 24 24" fill="currentColor" width="32" height="32">
+                        <path d="M8 5v14l11-7z"/>
+                    </svg>
+                </div>
+            </div>
+        `;
+
+        // Click handler
+        card.onclick = () => {
+            openPlayerScreen(file.message_id, file.file_name);
+        };
+
+        // Batch rendering to prevent freeze
+        if (i % 8 === 0) {
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
     }
 }
 
@@ -1531,9 +2959,13 @@ function updateMovieCard(file, movieData, index, container, type = 'grid') {
     card.className = 'movie-card';
     card.dataset.messageId = file.message_id;
     card.dataset.fileName = file.file_name;
+    // Store file info for fallback
+    card.dataset.hasThumb = file?.has_thumb ? 'true' : 'false';
+    card.dataset.thumbUrl = file?.has_thumb ? `${BACKEND_URL}/thumb/${file.message_id}` : '';
+
     card.innerHTML = `
         ${posterUrl
-            ? `<img class="movie-card__poster" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; this.parentElement.classList.add('poster-error');">`
+            ? `<img class="movie-card__poster" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; var t=this.parentElement.dataset.thumbUrl; if(t&&this.src!==t){this.src=t;}else{this.parentElement.classList.add('poster-error');}">`
             : `<div class="movie-card__placeholder">
                  <div class="movie-card__placeholder-icon">
                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
@@ -1576,183 +3008,218 @@ function updateMovieCard(file, movieData, index, container, type = 'grid') {
 }
 
 // ===========================================
-// PLAYER SCREEN
+// SERIES UI RENDERING
 // ===========================================
 
-async function openPlayerScreen(messageId, fileName) {
-    currentMessageId = messageId;
-    currentFileName = fileName;  // Store for progress tracking
+/**
+ * Render series card (collapsed view)
+ */
+async function renderSeriesCard(show) {
+    // Fetch series info from API (use show name with "tv series" for better results)
+    const movieData = await searchMovieInfo(show.name + ' tv series');
+    const posterUrl = movieData?.Poster && movieData.Poster !== 'N/A'
+        ? movieData.Poster
+        : null;
 
-    // Build streaming URL - direct to Rust backend
-    currentStreamUrl = `${BACKEND_URL}/stream/${messageId}`;
+    const totalSeasons = show.totalSeasons;
+    const totalEpisodes = show.totalEpisodes;
+    const qualities = Array.from(show.qualities).join(', ');
 
-    elements.playerTitle.textContent = fileName;
-    elements.videoPlayer.src = currentStreamUrl;
-
-    // Hide main, show player
-    elements.mainScreen.style.display = 'none';
-    elements.playerScreen.style.display = 'flex';
-
-    // Setup audio track detection
-    setupAudioTrackDetection();
-
-    // Start progress tracking
-    startProgressTracking();
-
-    // Resume from saved position if available
-    const savedPosition = getSavedPosition(messageId);
-    if (savedPosition > 0) {
-        elements.videoPlayer.addEventListener('loadedmetadata', function onLoaded() {
-            elements.videoPlayer.removeEventListener('loadedmetadata', onLoaded);
-            elements.videoPlayer.currentTime = savedPosition;
-            console.log(`Resuming playback from ${savedPosition.toFixed(1)}s`);
-        });
-    }
-
-    // Auto play
-    elements.videoPlayer.play().catch(() => { });
+    return `
+        <div class="series-card" data-show-name="${escapeHtml(show.nameKey)}">
+            ${posterUrl ?
+            `<img class="series-card__poster" src="${posterUrl}" alt="${escapeHtml(show.name)}" loading="lazy">` :
+            `<div class="series-card__placeholder">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                        <rect x="2" y="4" width="20" height="16" rx="2"/>
+                        <path d="M2 8h20M2 12h20M7 4v16"/>
+                    </svg>
+                </div>`
+        }
+            <div class="series-card__badge">TV SERIES</div>
+            <div class="series-card__gradient"></div>
+            <div class="series-card__info">
+                <h3 class="series-card__title">${escapeHtml(show.name)}</h3>
+                <div class="series-card__meta">
+                    <span>${totalSeasons} Season${totalSeasons > 1 ? 's' : ''}</span>
+                    <span>•</span>
+                    <span>${totalEpisodes} Episode${totalEpisodes > 1 ? 's' : ''}</span>
+                    ${qualities ? `<span>•</span><span>${qualities}</span>` : ''}
+                </div>
+            </div>
+            <div class="series-card__play-overlay">
+                <div class="series-card__play-icon">
+                    <svg viewBox="0 0 24 24" fill="currentColor" width="32" height="32">
+                        <path d="M8 5v14l11-7z"/>
+                    </svg>
+                </div>
+            </div>
+        </div>
+    `;
 }
 
-function setupAudioTrackDetection() {
-    const video = elements.videoPlayer;
-    const audioTrackContainer = document.getElementById('audio-track-container');
-    const audioTrackSelect = document.getElementById('audio-track-select');
-    const playerTip = document.getElementById('player-tip');
+/**
+ * Expand series to show season/episode list
+ */
+function expandSeries(showName, seriesMap) {
+    const show = seriesMap.get(showName);
+    if (!show) return;
 
-    // Reset
-    audioTrackContainer.style.display = 'none';
-    audioTrackSelect.innerHTML = '<option value="0">Default</option>';
-    if (playerTip) playerTip.style.display = 'none';
+    // Create modal or inline expansion
+    const modal = document.createElement('div');
+    modal.className = 'series-detail-modal';
+    modal.innerHTML = `
+        <div class="series-detail-modal__backdrop"></div>
+        <div class="series-detail-modal__content">
+            <button class="series-detail-modal__close">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+            </button>
+            
+            <div class="series-detail-header">
+                <h2>${escapeHtml(show.name)}</h2>
+                <p class="series-detail-stats">
+                    ${show.totalSeasons} Seasons • ${show.totalEpisodes} Episodes
+                </p>
+            </div>
+            
+            <div class="series-detail-seasons">
+                ${renderSeasonsList(show)}
+            </div>
+        </div>
+    `;
 
-    // Listen for loadedmetadata to detect audio tracks
-    video.addEventListener('loadedmetadata', function onMetadata() {
-        video.removeEventListener('loadedmetadata', onMetadata);
+    document.body.appendChild(modal);
 
-        // Check if audioTracks API is supported
-        if (video.audioTracks && video.audioTracks.length > 0) {
-            console.log(`Found ${video.audioTracks.length} audio tracks`);
+    // Close handlers
+    modal.querySelector('.series-detail-modal__close').addEventListener('click', () => {
+        modal.remove();
+    });
+    modal.querySelector('.series-detail-modal__backdrop').addEventListener('click', () => {
+        modal.remove();
+    });
 
-            if (video.audioTracks.length > 1) {
-                // Multiple audio tracks available
-                audioTrackSelect.innerHTML = '';
+    // Season accordion handlers
+    modal.querySelectorAll('.season-header').forEach(header => {
+        header.addEventListener('click', () => {
+            header.parentElement.classList.toggle('season--expanded');
+        });
+    });
 
-                for (let i = 0; i < video.audioTracks.length; i++) {
-                    const track = video.audioTracks[i];
-                    const option = document.createElement('option');
-                    option.value = i;
-                    option.textContent = track.label || track.language || `Track ${i + 1}`;
-                    if (track.enabled) {
-                        option.selected = true;
-                    }
-                    audioTrackSelect.appendChild(option);
-                }
-
-                audioTrackContainer.style.display = 'flex';
-
-                // Handle track switching
-                audioTrackSelect.onchange = function () {
-                    const selectedIndex = parseInt(this.value);
-                    for (let i = 0; i < video.audioTracks.length; i++) {
-                        video.audioTracks[i].enabled = (i === selectedIndex);
-                    }
-                    console.log(`Switched to audio track ${selectedIndex}`);
-                };
-            }
-        } else {
-            // audioTracks API not supported or single track
-            console.log('audioTracks API not available or single track');
-            if (playerTip) playerTip.style.display = 'block';
-        }
+    // Episode click handlers
+    modal.querySelectorAll('.episode-item').forEach(item => {
+        item.addEventListener('click', () => {
+            const messageId = parseInt(item.dataset.messageId);
+            const fileName = item.dataset.fileName;
+            const sourceId = item.dataset.sourceId;
+            modal.remove();
+            openPlayerScreen(messageId, fileName, sourceId);
+        });
     });
 }
 
-function closePlayerScreen() {
-    // Save final progress before closing
-    const video = elements.videoPlayer;
-    if (currentMessageId && video.currentTime > 0 && video.duration > 0) {
-        updateVideoProgress(currentMessageId, video.currentTime, video.duration, currentFileName);
-        saveWatchProgress();
-    }
+/**
+ * Render list of seasons with episodes
+ */
+function renderSeasonsList(show) {
+    return show.seasonsArray.map(seasonNum => {
+        const episodes = show.seasons.get(seasonNum);
 
-    // Stop progress tracking
-    stopProgressTracking();
-
-    video.pause();
-    video.src = '';
-    elements.playerScreen.style.display = 'none';
-    elements.mainScreen.style.display = 'flex';
-
-    // Refresh Continue Watching section
-    renderContinueWatching();
-
-    currentMessageId = null;
-    currentStreamUrl = null;
-    currentFileName = null;
-
-    // Hide audio track selector
-    const audioTrackContainer = document.getElementById('audio-track-container');
-    if (audioTrackContainer) audioTrackContainer.style.display = 'none';
-    const playerTip = document.getElementById('player-tip');
-    if (playerTip) playerTip.style.display = 'none';
+        return `
+            <div class="season">
+                <div class="season-header">
+                    <h3>Season ${seasonNum}</h3>
+                    <span class="season-episode-count">${episodes.length} Episodes</span>
+                    <svg class="season-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                        <path d="M6 9l6 6 6-6"/>
+                    </svg>
+                </div>
+                <div class="season-episodes">
+                    ${episodes.map((ep, idx) => `
+                        <div class="episode-item" 
+                             data-message-id="${ep.message_id}" 
+                             data-file-name="${escapeHtml(ep.file_name)}"
+                             data-source-id="${ep.sourceId || 'me'}">
+                            <div class="episode-number">${ep.episode}</div>
+                            <div class="episode-info">
+                                <span class="episode-title">Episode ${ep.episode}</span>
+                                <span class="episode-meta">${formatBytes(ep.file_size)}</span>
+                            </div>
+                            <div class="episode-play">
+                                <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20">
+                                    <path d="M8 5v14l11-7z"/>
+                                </svg>
+                            </div>
+                        </div>
+                    `).join('')}
+                </div>
+            </div>
+        `;
+    }).join('');
 }
 
-async function openInVlc() {
-    if (!currentStreamUrl) return;
-    elements.videoPlayer.pause();
+/**
+ * Render a single movie card as HTML string (for series integration)
+ */
+function renderMovieCardHTML(file, movieData) {
+    const posterUrl = getPosterUrl(movieData, file);
+    const { title: extractedTitle } = extractMovieTitle(file.file_name);
+    const title = movieData?.Title || extractedTitle;
+    const year = movieData?.Year || '';
+    const rating = movieData?.imdbRating || '';
+    const thumbUrl = file?.has_thumb ? `${BACKEND_URL}/thumb/${file.message_id}${file.sourceId && file.sourceId !== 'me' ? `?source=${file.sourceId}` : ''}` : '';
 
-    try {
-        if (window.__TAURI__) {
-            const { invoke } = window.__TAURI__.core;
-            await invoke('open_in_player', { player: 'vlc', url: currentStreamUrl });
-            console.log('Opened in VLC');
-        } else {
-            await navigator.clipboard.writeText(currentStreamUrl);
-            alert(`Stream URL copied to clipboard!\n\nOpen VLC and use:\nMedia → Open Network Stream\n\nURL: ${currentStreamUrl}`);
+    return `
+        <div class="movie-card" 
+             data-message-id="${file.message_id}" 
+             data-file-name="${escapeHtml(file.file_name)}"
+             data-thumb-url="${thumbUrl}"
+             onclick="openPlayerScreen(${file.message_id}, '${escapeHtml(file.file_name).replace(/'/g, "\\'")}')">
+            ${posterUrl ?
+            `<img class="movie-card__poster" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; var t=this.parentElement.dataset.thumbUrl; if(t&&this.src!==t){this.src=t;}else{this.parentElement.classList.add('poster-error');}">` :
+            `<div class="movie-card__placeholder">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                        <rect x="2" y="4" width="20" height="16" rx="2"/>
+                        <path d="M2 8h20M2 12h20M7 4v16"/>
+                    </svg>
+                </div>`
         }
-    } catch (error) {
-        console.error('VLC error:', error);
-        // Fallback: copy URL
-        await navigator.clipboard.writeText(currentStreamUrl);
-        alert(`Could not open VLC directly. URL copied to clipboard:\n${currentStreamUrl}`);
-    }
+            <div class="movie-card__gradient"></div>
+            <div class="movie-card__info">
+                <h3 class="movie-card__title">${escapeHtml(title)}</h3>
+                <div class="movie-card__meta">
+                    ${year ? `<span>${year}</span>` : ''}
+                    ${rating && rating !== 'N/A' ? `<span>⭐ ${rating}</span>` : ''}
+                </div>
+            </div>
+            <div class="movie-card__play-overlay">
+                <div class="movie-card__play-icon">
+                    <svg viewBox="0 0 24 24" fill="currentColor" width="32" height="32">
+                        <path d="M8 5v14l11-7z"/>
+                    </svg>
+                </div>
+            </div>
+        </div>
+    `;
 }
 
-async function openInMpv() {
-    if (!currentStreamUrl) return;
-    elements.videoPlayer.pause();
-
-    try {
-        if (window.__TAURI__) {
-            const { invoke } = window.__TAURI__.core;
-            await invoke('open_in_player', { player: 'mpv', url: currentStreamUrl });
-            console.log('Opened in mpv');
-        } else {
-            await navigator.clipboard.writeText(currentStreamUrl);
-            alert(`Stream URL copied to clipboard!\n\nRun in terminal:\nmpv "${currentStreamUrl}"`);
-        }
-    } catch (error) {
-        console.error('mpv error:', error);
-        // Fallback: copy URL
-        await navigator.clipboard.writeText(currentStreamUrl);
-        alert(`Could not open mpv directly. URL copied to clipboard:\n${currentStreamUrl}`);
-    }
-}
-
-function copyStreamUrl() {
-    if (!currentStreamUrl) return;
-    navigator.clipboard.writeText(currentStreamUrl).then(() => {
-        const btn = elements.copyUrl;
-        const originalText = btn.textContent;
-        btn.textContent = 'Copied!';
-        setTimeout(() => {
-            btn.textContent = originalText;
-        }, 2000);
+/**
+ * Attach click listeners to series cards
+ */
+function attachSeriesCardListeners(seriesMap) {
+    document.querySelectorAll('.series-card').forEach(card => {
+        card.addEventListener('click', () => {
+            const showName = card.dataset.showName;
+            expandSeries(showName, seriesMap);
+        });
     });
 }
 
 // ===========================================
 // EVENT LISTENERS
-// ===========================================
+// ============================================
 
 function setupEventListeners() {
     // Auth buttons
@@ -1772,14 +3239,7 @@ function setupEventListeners() {
         if (e.key === 'Enter') submitPassword();
     });
 
-    // Search
-    let searchTimeout;
-    elements.searchInput?.addEventListener('input', (e) => {
-        clearTimeout(searchTimeout);
-        searchTimeout = setTimeout(() => {
-            searchFiles(e.target.value);
-        }, 300);
-    });
+    // Search is handled below in the search page section
 
     // Sort (only if element exists)
     elements.sortSelect?.addEventListener('change', (e) => {
@@ -1833,21 +3293,60 @@ function setupEventListeners() {
             elements.sidebarItems.forEach(i => i.classList.remove('active'));
             item.classList.add('active');
 
-            // Toggle views
+            // Hide all views first
+            if (elements.searchView) elements.searchView.style.display = 'none';
+            if (elements.sourcesView) elements.sourcesView.style.display = 'none';
+            if (elements.settingsView) elements.settingsView.style.display = 'none';
+            if (elements.heroBanner) elements.heroBanner.style.display = 'none';
+            if (elements.continueWatchingSection) elements.continueWatchingSection.style.display = 'none';
+            if (elements.allMoviesSection) elements.allMoviesSection.style.display = 'none';
+            const latestSection = document.getElementById('latest-releases-section');
+            if (latestSection) latestSection.style.display = 'none';
+
+            // Show the selected view
             if (view === 'search') {
-                elements.searchView.style.display = 'block';
-                elements.heroBanner.style.display = 'none';
-                elements.continueWatchingSection.style.display = 'none';
-                elements.allMoviesSection.style.display = 'none';
+                elements.searchView.style.display = 'flex';
                 elements.searchInput?.focus();
+                renderSearchGrid(mediaFiles, 'Trending');
+            } else if (view === 'sources') {
+                elements.sourcesView.style.display = 'flex';
+                renderSourcesPage();
             } else if (view === 'home') {
-                elements.searchView.style.display = 'none';
                 elements.heroBanner.style.display = 'block';
                 elements.allMoviesSection.style.display = 'block';
+                if (latestSection) latestSection.style.display = 'block';
                 renderContinueWatching();
             }
         });
     });
+
+    // Search input with debounce
+    let searchTimeout;
+    elements.searchInput?.addEventListener('input', (e) => {
+        clearTimeout(searchTimeout);
+        const query = e.target.value.trim().toLowerCase();
+
+        searchTimeout = setTimeout(() => {
+            if (!query) {
+                // Show trending when search is empty
+                renderSearchGrid(mediaFiles, 'Trending');
+            } else {
+                // Filter movies by title
+                const filtered = mediaFiles.filter(file => {
+                    const { title } = extractMovieTitle(file.file_name);
+                    return title.toLowerCase().includes(query) ||
+                        file.file_name.toLowerCase().includes(query);
+                });
+                renderSearchGrid(filtered, `Results for "${e.target.value.trim()}"`);
+            }
+        }, 300);
+    });
+
+    // Discover Sources button
+    elements.discoverSourcesBtn?.addEventListener('click', discoverSources);
+
+    // Source Movies Back button
+    elements.sourceMoviesBack?.addEventListener('click', goBackToSourcesList);
 
     // Source selector change
     elements.sourceSelect?.addEventListener('change', (e) => {
@@ -1905,23 +3404,29 @@ function setupEventListeners() {
         }
     });
 
-    // Player controls
-    elements.playerBack.addEventListener('click', closePlayerScreen);
-    elements.playVlc.addEventListener('click', openInVlc);
-    elements.playMpv.addEventListener('click', openInMpv);
-    elements.copyUrl.addEventListener('click', copyStreamUrl);
 
-    // Escape key
-    document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') {
-            if (elements.playerScreen.style.display === 'flex') {
-                closePlayerScreen();
-            }
-        }
+    // Theme toggle checkbox in settings
+    elements.themeToggleCheckbox?.addEventListener('change', (e) => {
+        const newTheme = e.target.checked ? 'dark' : 'light';
+        setTheme(newTheme);
     });
 
-    // Theme toggle
-    elements.themeToggle?.addEventListener('click', toggleTheme);
+    // Settings button in sidebar
+    elements.settingsBtn?.addEventListener('click', switchToSettingsView);
+
+    // Sidebar user avatar click - also goes to settings
+    elements.sidebarUser?.addEventListener('click', switchToSettingsView);
+
+    // Logout button in settings
+    elements.logoutBtn?.addEventListener('click', async () => {
+        try {
+            await invoke('logout');
+            // Reload the page to show auth screen
+            window.location.reload();
+        } catch (e) {
+            console.error('Logout failed:', e);
+        }
+    });
 }
 
 // ===========================================

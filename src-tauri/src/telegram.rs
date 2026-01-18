@@ -1,15 +1,13 @@
+use grammers_client::types::photo_sizes::PhotoSize;
+use grammers_client::types::{Chat, LoginToken, PasswordToken, User};
+use grammers_client::{Client, Config, InitParams, SignInError};
+use grammers_session::Session;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use grammers_client::{Client, Config, SignInError, InitParams};
-use grammers_client::types::{LoginToken, PasswordToken}; 
-use grammers_session::Session;
-use grammers_tl_types::{
-    functions::messages, // `upload` removed as unused
-    // `InputDocumentFileLocation`, `InputMessagesFilterVideo` removed as unused
-    // `InputFileLocation` removed as unused
-};
-use std::path::PathBuf;
-use tracing::{info, error, warn}; // Changed from `log` to `tracing`
+use tracing::{error, info, warn}; // Changed from `log` to `tracing`
 
 // Hardcoded credentials as per user preference
 const API_ID: i32 = REDACTED_API_ID;
@@ -22,7 +20,13 @@ pub struct TelegramClient {
     phone_number: Arc<RwLock<Option<String>>>,
     login_token: Arc<RwLock<Option<LoginToken>>>, // Store the token object
     password_token: Arc<RwLock<Option<PasswordToken>>>, // Store the 2FA token
-    session_path: Arc<RwLock<Option<PathBuf>>>, // Path to save session
+    session_path: Arc<RwLock<Option<PathBuf>>>,   // Path to save session
+
+    // OPTIMIZATION: Cache for get_me() result to avoid repeated API calls
+    cached_me: Arc<RwLock<Option<User>>>,
+
+    // OPTIMIZATION: Cache for chat lookups by ID (used in list_media_from_source)
+    chat_cache: Arc<RwLock<HashMap<i64, Chat>>>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -39,7 +43,7 @@ pub struct MediaFile {
     pub size: i64,
     pub mime_type: String,
     pub duration: Option<i32>,
-    pub has_thumb: bool,  // Indicates if Telegram thumbnail is available
+    pub has_thumb: bool, // Indicates if Telegram thumbnail is available
 }
 
 // Watch progress marker for identifying the data message in Saved Messages
@@ -54,10 +58,10 @@ pub struct WatchProgressData {
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct WatchProgressItem {
-    pub position: f64,        // Playback position in seconds
-    pub duration: f64,        // Total duration in seconds
-    pub file_name: String,    // Movie filename
-    pub last_watched: i64,    // Unix timestamp
+    pub position: f64,     // Playback position in seconds
+    pub duration: f64,     // Total duration in seconds
+    pub file_name: String, // Movie filename
+    pub last_watched: i64, // Unix timestamp
 }
 
 // Sources marker for identifying the sources config message in Saved Messages
@@ -66,10 +70,10 @@ const SOURCES_MARKER: &str = "MIRAI_SOURCES::";
 /// Media source (chat/channel/group to fetch movies from)
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct MediaSource {
-    pub id: String,           // Chat ID ("me" for saved messages, or numeric ID)
-    pub source_type: String,  // "saved", "channel", "group", "user"
-    pub name: String,         // Display name
-    pub is_default: bool,     // Whether this is the default source
+    pub id: String,          // Chat ID ("me" for saved messages, or numeric ID)
+    pub source_type: String, // "saved", "channel", "group", "user"
+    pub name: String,        // Display name
+    pub is_default: bool,    // Whether this is the default source
 }
 
 /// Sources configuration stored in Telegram
@@ -88,6 +92,8 @@ impl TelegramClient {
             login_token: Arc::new(RwLock::new(None)),
             password_token: Arc::new(RwLock::new(None)),
             session_path: Arc::new(RwLock::new(None)),
+            cached_me: Arc::new(RwLock::new(None)),
+            chat_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -95,15 +101,15 @@ impl TelegramClient {
         let mut path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         #[cfg(target_os = "windows")]
         {
-            path.push(".teledrive"); 
+            path.push(".teledrive");
         }
         #[cfg(not(target_os = "windows"))]
         {
-             if let Ok(home) = std::env::var("HOME") {
-                 path = PathBuf::from(home).join(".teledrive");
-             }
+            if let Ok(home) = std::env::var("HOME") {
+                path = PathBuf::from(home).join(".teledrive");
+            }
         }
-        
+
         if !path.exists() {
             let _ = std::fs::create_dir_all(&path);
         }
@@ -138,7 +144,9 @@ impl TelegramClient {
         let client_guard = self.client.read().await;
         if let Some(client) = client_guard.as_ref() {
             if let Some(path) = self.session_path.read().await.as_ref() {
-                client.session().save_to_file(path)
+                client
+                    .session()
+                    .save_to_file(path)
                     .map_err(|e| format!("Failed to save session: {}", e))?;
                 info!("Session saved to {:?}", path);
             }
@@ -187,10 +195,12 @@ impl TelegramClient {
     pub async fn sign_in(&self, code: String) -> Result<AuthState, String> {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
-        
+
         // Hold the lock during the async call
         let token_guard = self.login_token.read().await;
-        let token = token_guard.as_ref().ok_or("No login token (restart auth)")?;
+        let token = token_guard
+            .as_ref()
+            .ok_or("No login token (restart auth)")?;
 
         match client.sign_in(token, &code).await {
             Ok(_) => {
@@ -211,8 +221,8 @@ impl TelegramClient {
                 *self.password_token.write().await = Some(token.clone());
                 Ok(AuthState {
                     success: true,
-                    step: "password".to_string(), 
-                    error: token.hint().map(|s| s.to_string()), 
+                    step: "password".to_string(),
+                    error: token.hint().map(|s| s.to_string()),
                 })
             }
             Err(e) => Ok(AuthState {
@@ -254,148 +264,261 @@ impl TelegramClient {
         }
     }
 
+    /// Get current user info (public API, returns username string)
     pub async fn get_me(&self) -> Result<String, String> {
-         let client_guard = self.client.read().await;
-         let client = client_guard.as_ref().ok_or("Client not initialized")?;
-         let me = client.get_me().await.map_err(|e| e.to_string())?;
-         Ok(me.username().map(|u| u.to_string()).unwrap_or_else(|| "Unknown".to_string()))
+        let user = self.get_cached_user().await?;
+        Ok(user
+            .username()
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| "Unknown".to_string()))
     }
 
-    // List "Saved Messages" media
-    pub async fn list_media(&self, limit: usize, offset_id: i32) -> Result<Vec<MediaFile>, String> {
+    /// Helper: Get Chat object by source ID (with caching)
+    /// source_id can be "me" or a chat/channel ID
+    pub async fn get_chat_by_source_id(&self, source_id: &str) -> Result<Chat, String> {
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+
+        // 1. Handle "me" (Saved Messages)
+        if source_id == "me" {
+            return Ok(Chat::User(self.get_cached_user().await?));
+        }
+
+        let chat_id: i64 = source_id.parse().map_err(|_| "Invalid source ID")?;
+
+        // 2. Check cache first
+        {
+            let cache = self.chat_cache.read().await;
+            if let Some(chat) = cache.get(&chat_id) {
+                return Ok(chat.clone());
+            }
+        }
+
+        // 3. Search in dialogs
+        // Note: This iterates dialogs to find the chat. For very large account usage,
+        // we might need more efficient ways (like resolve_username if we had it, or get_entity)
+        // But get_entity often requires access hash which we might not have reliably without dialogs.
+        let mut dialogs = client.iter_dialogs();
+        while let Some(dialog) = dialogs.next().await.map_err(|e| e.to_string())? {
+            let chat = dialog.chat();
+            if chat.id() == chat_id {
+                // Found it! Cache and return
+                let mut cache = self.chat_cache.write().await;
+                cache.insert(chat_id, chat.clone());
+                return Ok(chat.clone());
+            }
+        }
+
+        Err(format!("Chat not found for ID: {}", source_id))
+    }
+
+    /// OPTIMIZATION: Get cached User object, fetching only if not cached
+    /// Returns the cached User for internal use (avoids repeated API calls)
+    async fn get_cached_user(&self) -> Result<User, String> {
+        // Check cache first
+        {
+            let cache_guard = self.cached_me.read().await;
+            if let Some(ref user) = *cache_guard {
+                return Ok(user.clone());
+            }
+        }
+
+        // Not cached, fetch from API
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
         let me = client.get_me().await.map_err(|e| e.to_string())?;
 
+        // Store in cache
+        {
+            let mut cache_guard = self.cached_me.write().await;
+            *cache_guard = Some(me.clone());
+        }
+
+        info!("Cached user info for: {:?}", me.username());
+        Ok(me)
+    }
+
+    /// Clear user cache (call on logout or auth changes)
+    pub async fn clear_user_cache(&self) {
+        let mut cache_guard = self.cached_me.write().await;
+        *cache_guard = None;
+        info!("Cleared user cache");
+    }
+
+    // List "Saved Messages" media (OPTIMIZED: uses cached user)
+    pub async fn list_media(&self, limit: usize, offset_id: i32) -> Result<Vec<MediaFile>, String> {
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let me = self.get_cached_user().await?;
+
         let mut files = Vec::new();
         // Use iter_messages with limit
         let mut messages = client.iter_messages(me).limit(limit);
-        
+
         if offset_id > 0 {
             messages = messages.offset_id(offset_id);
         }
 
         while let Some(msg) = messages.next().await.map_err(|e| e.to_string())? {
             if let Some(media) = msg.media() {
-                 match media {
-                     grammers_client::types::Media::Document(doc) => {
-                         if doc.mime_type().map(|m| m.starts_with("video") || m.starts_with("audio")).unwrap_or(false) {
-                             // Check if document has a thumbnail
-                             let has_thumb = !doc.thumbs().is_empty();
-                             
-                             files.push(MediaFile {
-                                 message_id: msg.id(),
-                                 file_name: doc.name().to_string(),
-                                 size: doc.size() as i64,
-                                 mime_type: doc.mime_type().unwrap_or("application/octet-stream").to_string(),
-                                 duration: None, 
-                                 has_thumb,
-                             });
-                         }
-                     }
-                     _ => {}
-                 }
+                match media {
+                    grammers_client::types::Media::Document(doc) => {
+                        if doc
+                            .mime_type()
+                            .map(|m| m.starts_with("video") || m.starts_with("audio"))
+                            .unwrap_or(false)
+                        {
+                            // Check if document has a thumbnail
+                            let has_thumb = !doc.thumbs().is_empty();
+
+                            files.push(MediaFile {
+                                message_id: msg.id(),
+                                file_name: doc.name().to_string(),
+                                size: doc.size() as i64,
+                                mime_type: doc
+                                    .mime_type()
+                                    .unwrap_or("application/octet-stream")
+                                    .to_string(),
+                                duration: None,
+                                has_thumb,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
 
         Ok(files)
     }
 
-    pub async fn search_media(&self, query: String, limit: usize) -> Result<Vec<MediaFile>, String> {
+    pub async fn search_media(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<MediaFile>, String> {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
-        let me = client.get_me().await.map_err(|e| e.to_string())?;
+        let me = self.get_cached_user().await?;
 
         let mut files = Vec::new();
         let mut messages = client.search_messages(me).query(&query).limit(limit);
 
         while let Some(msg) = messages.next().await.map_err(|e| e.to_string())? {
             if let Some(media) = msg.media() {
-                 match media {
-                     grammers_client::types::Media::Document(doc) => {
-                         let mime = doc.mime_type().unwrap_or("unknown");
-                         if mime.starts_with("video") || mime.starts_with("audio") {
-                             // Check if document has a thumbnail
-                             let has_thumb = !doc.thumbs().is_empty();
-                             
-                             info!("Found media: name={:?}, mime={}, size={}, id={}, has_thumb={}", 
-                                   doc.name(), mime, doc.size(), doc.id(), has_thumb);
-                             
-                             files.push(MediaFile {
-                                 message_id: msg.id(),
-                                 file_name: doc.name().to_string(),
-                                 size: doc.size() as i64,
-                                 mime_type: mime.to_string(),
-                                 duration: None, 
-                                 has_thumb,
-                             });
-                         } else {
-                             info!("Skipping document: mime={}, name={:?}", mime, doc.name());
-                         }
-                     }
-                     _ => {}
-                 }
+                match media {
+                    grammers_client::types::Media::Document(doc) => {
+                        let mime = doc.mime_type().unwrap_or("unknown");
+                        if mime.starts_with("video") || mime.starts_with("audio") {
+                            // Check if document has a thumbnail
+                            let has_thumb = !doc.thumbs().is_empty();
+
+                            info!(
+                                "Found media: name={:?}, mime={}, size={}, id={}, has_thumb={}",
+                                doc.name(),
+                                mime,
+                                doc.size(),
+                                doc.id(),
+                                has_thumb
+                            );
+
+                            files.push(MediaFile {
+                                message_id: msg.id(),
+                                file_name: doc.name().to_string(),
+                                size: doc.size() as i64,
+                                mime_type: mime.to_string(),
+                                duration: None,
+                                has_thumb,
+                            });
+                        } else {
+                            info!("Skipping document: mime={}, name={:?}", mime, doc.name());
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(files)
     }
 
-    
-    // Core Streaming Function - Zero-Storage MTProto streaming
-    pub async fn stream_file_chunk(&self, message_id: i32, offset: i64, limit: i32) -> Result<Vec<u8>, String> {
+    // Core Streaming Function - Zero-Storage MTProto streaming (OPTIMIZED: uses cached user)
+    pub async fn stream_file_chunk(
+        &self,
+        message_id: i32,
+        source_id: Option<String>,
+        offset: i64,
+        limit: i32,
+    ) -> Result<Vec<u8>, String> {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
-        
-        // Get current user (for Saved Messages)
-        let me = client.get_me().await.map_err(|e| e.to_string())?;
-        
+
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+
+        // Get chat to fetch from (default to "me")
+        let source = source_id.unwrap_or_else(|| "me".to_string());
+        let chat = self.get_chat_by_source_id(&source).await?;
+
         // Fetch the specific message by ID
-        let msgs = client.get_messages_by_id(me, &[message_id]).await.map_err(|e| e.to_string())?;
-        let msg = msgs.first().ok_or("Message not found")?.as_ref().ok_or("Message was deleted")?;
-        
+        let msgs = client
+            .get_messages_by_id(&chat, &[message_id])
+            .await
+            .map_err(|e| e.to_string())?;
+        let msg = msgs
+            .first()
+            .ok_or("Message not found")?
+            .as_ref()
+            .ok_or("Message was deleted")?;
+
         // Get media from message
         let media = msg.media().ok_or("No media in message")?;
-        
+
         // Log video info for debugging
         if let grammers_client::types::Media::Document(ref doc) = media {
-            info!("Streaming document: name={}, size={}, offset={}, limit={}", 
-                  doc.name(), doc.size(), offset, limit);
+            info!(
+                "Streaming document: name={}, size={}, offset={}, limit={}",
+                doc.name(),
+                doc.size(),
+                offset,
+                limit
+            );
         }
-        
-        // Wrap media in Downloadable enum 
+
+        // Wrap media in Downloadable enum
         let downloadable = grammers_client::types::Downloadable::Media(media);
-        
+
         // Use iter_download for zero-storage streaming
         // This fetches bytes directly into memory via MTProto's upload.getFile
-        // 
+        //
         // Note: DownloadIter uses chunk_size and skip_chunks to control offset.
         // We set a chunk size aligned with Telegram's requirements (MIN_CHUNK_SIZE = 4096)
         // and calculate how many chunks to skip based on the requested offset.
-        
+
         const CHUNK_SIZE: i32 = 524288; // 512KB chunks (divisible by 4096)
-        
+
         let chunks_to_skip = (offset / CHUNK_SIZE as i64) as i32;
         let offset_in_chunk = (offset % CHUNK_SIZE as i64) as usize;
-        
-        let mut download = client.iter_download(&downloadable)
+
+        let mut download = client
+            .iter_download(&downloadable)
             .chunk_size(CHUNK_SIZE)
             .skip_chunks(chunks_to_skip);
-        
+
         let mut chunk_data = Vec::with_capacity(limit as usize);
         let mut remaining = limit as usize;
         let mut is_first_chunk = true;
-        
+
         while remaining > 0 {
             match download.next().await {
                 Ok(Some(bytes)) => {
                     // For the first chunk, skip to the correct offset within the chunk
                     let start = if is_first_chunk { offset_in_chunk } else { 0 };
                     is_first_chunk = false;
-                    
+
                     if start >= bytes.len() {
                         continue; // Edge case: offset beyond this chunk
                     }
-                    
+
                     let available = &bytes[start..];
                     let to_take = remaining.min(available.len());
                     chunk_data.extend_from_slice(&available[..to_take]);
@@ -405,35 +528,65 @@ impl TelegramClient {
                 Err(e) => return Err(format!("Download error: {}", e)),
             }
         }
-        
-        info!("Streamed {} bytes for message {}", chunk_data.len(), message_id);
+
+        info!(
+            "Streamed {} bytes for message {}",
+            chunk_data.len(),
+            message_id
+        );
         Ok(chunk_data)
     }
 
-    
-    pub async fn get_file_size(&self, message_id: i32) -> Result<i64, String> {
+    pub async fn get_file_size(
+        &self,
+        message_id: i32,
+        source_id: Option<String>,
+    ) -> Result<i64, String> {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
-        let me = client.get_me().await.map_err(|e| e.to_string())?;
-        let msgs = client.get_messages_by_id(me, &[message_id]).await.map_err(|e| e.to_string())?;
-        let msg = msgs.first().ok_or("Message not found")?.as_ref().ok_or("Message deleted")?;
-         match msg.media() {
+
+        let source = source_id.unwrap_or_else(|| "me".to_string());
+        let chat = self.get_chat_by_source_id(&source).await?;
+
+        let msgs = client
+            .get_messages_by_id(&chat, &[message_id])
+            .await
+            .map_err(|e| e.to_string())?;
+        let msg = msgs
+            .first()
+            .ok_or("Message not found")?
+            .as_ref()
+            .ok_or("Message deleted")?;
+        match msg.media() {
             Some(grammers_client::types::Media::Document(d)) => Ok(d.size() as i64),
-             _ => Err("Not a document".to_string()),
+            _ => Err("Not a document".to_string()),
         }
     }
 
     /// Get thumbnail bytes for a video message
-    pub async fn get_thumbnail(&self, message_id: i32) -> Result<Vec<u8>, String> {
+    pub async fn get_thumbnail(
+        &self,
+        message_id: i32,
+        source_id: Option<String>,
+    ) -> Result<Vec<u8>, String> {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
-        let me = client.get_me().await.map_err(|e| e.to_string())?;
-        
-        let msgs = client.get_messages_by_id(me, &[message_id]).await.map_err(|e| e.to_string())?;
-        let msg = msgs.first().ok_or("Message not found")?.as_ref().ok_or("Message deleted")?;
-        
+
+        let source = source_id.unwrap_or_else(|| "me".to_string());
+        let chat = self.get_chat_by_source_id(&source).await?;
+
+        let msgs = client
+            .get_messages_by_id(&chat, &[message_id])
+            .await
+            .map_err(|e| e.to_string())?;
+        let msg = msgs
+            .first()
+            .ok_or("Message not found")?
+            .as_ref()
+            .ok_or("Message deleted")?;
+
         let media = msg.media().ok_or("No media in message")?;
-        
+
         match media {
             grammers_client::types::Media::Document(ref doc) => {
                 // Get the thumbnail from document
@@ -441,33 +594,56 @@ impl TelegramClient {
                 if thumbs.is_empty() {
                     return Err("No thumbnails available".to_string());
                 }
-                
-                // Get the best quality thumbnail (usually the last one)
-                // Download the document's thumbnail via the Downloadable::Media
-                // We use the thumb attribute which should be a PhotoSize
-                let downloadable = grammers_client::types::Downloadable::Media(media);
-                
-                // Download thumbnail - iter_download with small chunk and take first
-                let mut download = client.iter_download(&downloadable)
-                    .chunk_size(1024 * 64); // 64KB chunks for small thumbnails
-                
+
+                // Select the best quality thumbnail
+                // We want the most detailed one, but not too big
+                let thumb = thumbs
+                    .iter()
+                    .max_by_key(|t| match t {
+                        PhotoSize::Size(s) => s.width * s.height,
+                        PhotoSize::Progressive(s) => s.width * s.height,
+                        _ => 0,
+                    })
+                    .ok_or("No suitable thumbnail size found")?;
+
+                info!(
+                    "Downloading thumbnail for message {}: {:?}",
+                    message_id, thumb
+                );
+                let downloadable = grammers_client::types::Downloadable::PhotoSize(thumb.clone());
+
+                // Download thumbnail - iter_download with small chunk
+                let mut download = client.iter_download(&downloadable).chunk_size(65536); // 64KB chunks
+
                 let mut thumb_data = Vec::new();
-                // Thumbnails are small, so we just download the whole thing
-                // But we cap at 500KB for safety
-                let max_size = 500 * 1024;
-                
-                while let Ok(Some(chunk)) = download.next().await {
-                    thumb_data.extend_from_slice(&chunk);
-                    if thumb_data.len() > max_size {
-                        break;
+                let max_size = 1024 * 1024; // Cap at 1MB for safety
+
+                loop {
+                    match download.next().await {
+                        Ok(Some(chunk)) => {
+                            thumb_data.extend_from_slice(&chunk);
+                            if thumb_data.len() > max_size {
+                                warn!(
+                                    "Thumbnail for message {} exceeded 1MB, truncating",
+                                    message_id
+                                );
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => return Err(format!("Download failed: {}", e)),
                     }
                 }
-                
+
                 if thumb_data.is_empty() {
-                    return Err("Failed to download thumbnail".to_string());
+                    return Err("Failed to download thumbnail data".to_string());
                 }
-                
-                info!("Downloaded thumbnail: {} bytes for message {}", thumb_data.len(), message_id);
+
+                info!(
+                    "Downloaded thumbnail: {} bytes for message {}",
+                    thumb_data.len(),
+                    message_id
+                );
                 Ok(thumb_data)
             }
             _ => Err("Not a document".to_string()),
@@ -479,7 +655,7 @@ impl TelegramClient {
     pub async fn get_watch_progress(&self) -> Result<WatchProgressData, String> {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
-        let me = client.get_me().await.map_err(|e| e.to_string())?;
+        let me = self.get_cached_user().await?;
 
         // Search for the watch data message using the marker
         let mut messages = client.search_messages(me).query(WATCH_DATA_MARKER).limit(1);
@@ -510,11 +686,14 @@ impl TelegramClient {
     pub async fn save_watch_progress(&self, data: String) -> Result<bool, String> {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
-        let me = client.get_me().await.map_err(|e| e.to_string())?;
+        let me = self.get_cached_user().await?;
 
         // First, try to find existing watch data message
         let mut existing_msg_id: Option<i32> = None;
-        let mut messages = client.search_messages(&me).query(WATCH_DATA_MARKER).limit(1);
+        let mut messages = client
+            .search_messages(&me)
+            .query(WATCH_DATA_MARKER)
+            .limit(1);
 
         while let Some(msg) = messages.next().await.map_err(|e| e.to_string())? {
             if msg.text().starts_with(WATCH_DATA_MARKER) {
@@ -528,9 +707,12 @@ impl TelegramClient {
         if let Some(msg_id) = existing_msg_id {
             // Edit existing message
             info!("Editing existing watch progress message (id: {})", msg_id);
-            
+
             // Get the message to edit
-            let msgs = client.get_messages_by_id(&me, &[msg_id]).await.map_err(|e| e.to_string())?;
+            let msgs = client
+                .get_messages_by_id(&me, &[msg_id])
+                .await
+                .map_err(|e| e.to_string())?;
             if let Some(Some(msg)) = msgs.first() {
                 msg.edit(full_message).await.map_err(|e| {
                     error!("Failed to edit watch progress: {}", e);
@@ -547,7 +729,7 @@ impl TelegramClient {
             error!("Failed to save watch progress: {}", e);
             e.to_string()
         })?;
-        
+
         info!("Watch progress saved successfully");
         Ok(true)
     }
@@ -556,7 +738,7 @@ impl TelegramClient {
     pub async fn get_sources(&self) -> Result<SourcesConfig, String> {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
-        let me = client.get_me().await.map_err(|e| e.to_string())?;
+        let me = self.get_cached_user().await?;
 
         // Search for the sources config message
         let mut messages = client.search_messages(me).query(SOURCES_MARKER).limit(1);
@@ -592,7 +774,7 @@ impl TelegramClient {
     pub async fn save_sources(&self, data: String) -> Result<bool, String> {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
-        let me = client.get_me().await.map_err(|e| e.to_string())?;
+        let me = self.get_cached_user().await?;
 
         // Find existing sources message
         let mut existing_msg_id: Option<i32> = None;
@@ -609,7 +791,10 @@ impl TelegramClient {
 
         if let Some(msg_id) = existing_msg_id {
             info!("Editing existing sources config (id: {})", msg_id);
-            let msgs = client.get_messages_by_id(&me, &[msg_id]).await.map_err(|e| e.to_string())?;
+            let msgs = client
+                .get_messages_by_id(&me, &[msg_id])
+                .await
+                .map_err(|e| e.to_string())?;
             if let Some(Some(msg)) = msgs.first() {
                 msg.edit(full_message).await.map_err(|e| e.to_string())?;
                 info!("Sources config updated");
@@ -619,48 +804,30 @@ impl TelegramClient {
 
         // Send new message
         info!("Creating new sources config message");
-        client.send_message(&me, full_message).await.map_err(|e| e.to_string())?;
+        client
+            .send_message(&me, full_message)
+            .await
+            .map_err(|e| e.to_string())?;
         info!("Sources config saved");
         Ok(true)
     }
 
     /// List media from a specific source (chat/channel/group)
-    pub async fn list_media_from_source(&self, source_id: String, limit: usize, offset_id: i32) -> Result<Vec<MediaFile>, String> {
+    pub async fn list_media_from_source(
+        &self,
+        source_id: String,
+        limit: usize,
+        offset_id: i32,
+    ) -> Result<Vec<MediaFile>, String> {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
 
-        // Get the chat to fetch from
-        let chat = if source_id == "me" {
-            // Saved Messages (self)
-            grammers_client::types::Chat::User(client.get_me().await.map_err(|e| e.to_string())?)
-        } else {
-            // Parse as channel/group ID
-            let chat_id: i64 = source_id.parse().map_err(|_| "Invalid source ID")?;
-            
-            // Find chat by ID in dialogs
-            let mut found_chat: Option<grammers_client::types::Chat> = None;
-            let mut dialogs = client.iter_dialogs();
-            
-            while let Some(dialog) = dialogs.next().await.map_err(|e| e.to_string())? {
-                let dialog_chat = dialog.chat();
-                let dialog_id = match &dialog_chat {
-                    grammers_client::types::Chat::User(u) => u.id(),
-                    grammers_client::types::Chat::Group(g) => g.id(),
-                    grammers_client::types::Chat::Channel(c) => c.id(),
-                };
-                
-                if dialog_id == chat_id {
-                    found_chat = Some(dialog_chat.clone());
-                    break;
-                }
-            }
-            
-            found_chat.ok_or_else(|| format!("Could not find chat with ID {}", chat_id))?
-        };
+        // Get the chat using shared helper
+        let chat = self.get_chat_by_source_id(&source_id).await?;
 
         let mut files = Vec::new();
         let mut messages = client.iter_messages(&chat).limit(limit);
-        
+
         if offset_id > 0 {
             messages = messages.offset_id(offset_id);
         }
@@ -669,14 +836,21 @@ impl TelegramClient {
             if let Some(media) = msg.media() {
                 match media {
                     grammers_client::types::Media::Document(doc) => {
-                        if doc.mime_type().map(|m| m.starts_with("video") || m.starts_with("audio")).unwrap_or(false) {
+                        if doc
+                            .mime_type()
+                            .map(|m| m.starts_with("video") || m.starts_with("audio"))
+                            .unwrap_or(false)
+                        {
                             let has_thumb = !doc.thumbs().is_empty();
-                            
+
                             files.push(MediaFile {
                                 message_id: msg.id(),
                                 file_name: doc.name().to_string(),
                                 size: doc.size() as i64,
-                                mime_type: doc.mime_type().unwrap_or("application/octet-stream").to_string(),
+                                mime_type: doc
+                                    .mime_type()
+                                    .unwrap_or("application/octet-stream")
+                                    .to_string(),
                                 duration: None,
                                 has_thumb,
                             });
@@ -687,7 +861,11 @@ impl TelegramClient {
             }
         }
 
-        info!("Listed {} media files from source {}", files.len(), source_id);
+        info!(
+            "Listed {} media files from source {}",
+            files.len(),
+            source_id
+        );
         Ok(files)
     }
 
@@ -701,18 +879,23 @@ impl TelegramClient {
         // Try to resolve as username first
         if let Ok(Some(chat)) = client.resolve_username(&query).await {
             let (id, source_type, name) = match &chat {
-                grammers_client::types::Chat::User(u) => {
-                    (u.id().to_string(), "user".to_string(), 
-                     u.first_name().to_string())
-                }
-                grammers_client::types::Chat::Group(g) => {
-                    (g.id().to_string(), "group".to_string(), g.title().to_string())
-                }
-                grammers_client::types::Chat::Channel(c) => {
-                    (c.id().to_string(), "channel".to_string(), c.title().to_string())
-                }
+                grammers_client::types::Chat::User(u) => (
+                    u.id().to_string(),
+                    "user".to_string(),
+                    u.first_name().to_string(),
+                ),
+                grammers_client::types::Chat::Group(g) => (
+                    g.id().to_string(),
+                    "group".to_string(),
+                    g.title().to_string(),
+                ),
+                grammers_client::types::Chat::Channel(c) => (
+                    c.id().to_string(),
+                    "channel".to_string(),
+                    c.title().to_string(),
+                ),
             };
-            
+
             results.push(MediaSource {
                 id,
                 source_type,
@@ -734,9 +917,15 @@ impl TelegramClient {
 
             if title.to_lowercase().contains(&query.to_lowercase()) {
                 let (id, source_type) = match &chat {
-                    grammers_client::types::Chat::User(u) => (u.id().to_string(), "user".to_string()),
-                    grammers_client::types::Chat::Group(g) => (g.id().to_string(), "group".to_string()),
-                    grammers_client::types::Chat::Channel(c) => (c.id().to_string(), "channel".to_string()),
+                    grammers_client::types::Chat::User(u) => {
+                        (u.id().to_string(), "user".to_string())
+                    }
+                    grammers_client::types::Chat::Group(g) => {
+                        (g.id().to_string(), "group".to_string())
+                    }
+                    grammers_client::types::Chat::Channel(c) => {
+                        (c.id().to_string(), "channel".to_string())
+                    }
                 };
 
                 // Avoid duplicates
@@ -757,6 +946,82 @@ impl TelegramClient {
         }
 
         info!("Found {} chats matching '{}'", results.len(), query);
+        Ok(results)
+    }
+
+    /// Get all dialogs that have video media (for discover functionality)
+    pub async fn get_dialogs_with_media(&self) -> Result<Vec<MediaSource>, String> {
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+
+        let mut results = Vec::new();
+        let mut dialogs = client.iter_dialogs();
+        let mut count = 0;
+        let max_dialogs = 50; // Limit for performance
+
+        while let Some(dialog) = dialogs.next().await.map_err(|e| e.to_string())? {
+            let chat = dialog.chat();
+
+            let (id, source_type, name) = match &chat {
+                grammers_client::types::Chat::User(u) => {
+                    // Skip bots and self
+                    if u.is_bot() {
+                        continue;
+                    }
+                    (
+                        u.id().to_string(),
+                        "user".to_string(),
+                        u.first_name().to_string(),
+                    )
+                }
+                grammers_client::types::Chat::Group(g) => (
+                    g.id().to_string(),
+                    "group".to_string(),
+                    g.title().to_string(),
+                ),
+                grammers_client::types::Chat::Channel(c) => (
+                    c.id().to_string(),
+                    "channel".to_string(),
+                    c.title().to_string(),
+                ),
+            };
+
+            // Check if this chat has any video files
+            let mut has_video = false;
+            let chat_clone = chat.clone();
+            let mut messages = client.iter_messages(chat_clone).limit(20); // Check first 20 messages
+
+            while let Some(msg) = messages.next().await.map_err(|e| e.to_string())? {
+                if let Some(media) = msg.media() {
+                    if let grammers_client::types::Media::Document(doc) = media {
+                        if doc
+                            .mime_type()
+                            .map(|m| m.starts_with("video"))
+                            .unwrap_or(false)
+                        {
+                            has_video = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if has_video {
+                results.push(MediaSource {
+                    id,
+                    source_type,
+                    name,
+                    is_default: false,
+                });
+            }
+
+            count += 1;
+            if count >= max_dialogs {
+                break;
+            }
+        }
+
+        info!("Discovered {} sources with video content", results.len());
         Ok(results)
     }
 }

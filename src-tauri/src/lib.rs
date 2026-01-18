@@ -1,5 +1,5 @@
 //! TeleDrive - Tauri Desktop App
-//! 
+//!
 //! Rust Backend Integration
 //! - Handles Telegram Auth & Listing via Tauri Commands
 //! - Handles Streaming via Axum HTTP Server (localhost:8765)
@@ -8,14 +8,14 @@
 #[macro_use]
 extern crate objc;
 
-use tauri::{State, Manager};
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use tauri::State;
 
-mod telegram;
 mod server;
+mod telegram;
 
-use telegram::{TelegramClient, AuthState, MediaFile, WatchProgressData, SourcesConfig, MediaSource};
+use telegram::{
+    AuthState, MediaFile, MediaSource, SourcesConfig, TelegramClient, WatchProgressData,
+};
 
 // ============================================================================
 // Tauri Commands - Bridge Frontend to Rust Client
@@ -24,9 +24,17 @@ use telegram::{TelegramClient, AuthState, MediaFile, WatchProgressData, SourcesC
 #[tauri::command]
 async fn check_auth_state(client: State<'_, TelegramClient>) -> Result<AuthState, String> {
     if client.is_authorized().await {
-        Ok(AuthState { success: true, step: "ready".to_string(), error: None })
+        Ok(AuthState {
+            success: true,
+            step: "ready".to_string(),
+            error: None,
+        })
     } else {
-        Ok(AuthState { success: false, step: "initial".to_string(), error: None })
+        Ok(AuthState {
+            success: false,
+            step: "initial".to_string(),
+            error: None,
+        })
     }
 }
 
@@ -54,7 +62,10 @@ async fn send_code(client: State<'_, TelegramClient>, code: String) -> Result<Au
 }
 
 #[tauri::command]
-async fn send_password(client: State<'_, TelegramClient>, password: String) -> Result<AuthState, String> {
+async fn send_password(
+    client: State<'_, TelegramClient>,
+    password: String,
+) -> Result<AuthState, String> {
     client.check_password(password).await
 }
 
@@ -67,14 +78,22 @@ async fn get_user_me(client: State<'_, TelegramClient>) -> Result<serde_json::Va
 }
 
 #[tauri::command]
-async fn list_media(client: State<'_, TelegramClient>, offset_id: i32, limit: i32) -> Result<Vec<MediaFile>, String> {
+async fn list_media(
+    client: State<'_, TelegramClient>,
+    offset_id: i32,
+    limit: i32,
+) -> Result<Vec<MediaFile>, String> {
     // Cast limit carefully
     let limit = if limit < 0 { 50 } else { limit as usize };
     client.list_media(limit, offset_id).await
 }
 
 #[tauri::command]
-async fn search_media(client: State<'_, TelegramClient>, query: String, limit: i32) -> Result<Vec<MediaFile>, String> {
+async fn search_media(
+    client: State<'_, TelegramClient>,
+    query: String,
+    limit: i32,
+) -> Result<Vec<MediaFile>, String> {
     let limit = if limit < 0 { 50 } else { limit as usize };
     client.search_media(query, limit).await
 }
@@ -91,13 +110,18 @@ async fn check_backend_health() -> Result<bool, String> {
 
 /// Get watch progress from Telegram Saved Messages
 #[tauri::command]
-async fn get_watch_progress(client: State<'_, TelegramClient>) -> Result<WatchProgressData, String> {
+async fn get_watch_progress(
+    client: State<'_, TelegramClient>,
+) -> Result<WatchProgressData, String> {
     client.get_watch_progress().await
 }
 
 /// Save watch progress to Telegram Saved Messages
 #[tauri::command]
-async fn save_watch_progress(client: State<'_, TelegramClient>, data: String) -> Result<bool, String> {
+async fn save_watch_progress(
+    client: State<'_, TelegramClient>,
+    data: String,
+) -> Result<bool, String> {
     client.save_watch_progress(data).await
 }
 
@@ -108,18 +132,24 @@ async fn open_in_player(player: String, url: String) -> Result<(), String> {
     let result = match player.as_str() {
         "vlc" => {
             #[cfg(target_os = "windows")]
-            { Command::new("cmd").args(["/C", "start", "vlc", &url]).spawn() }
+            {
+                Command::new("cmd")
+                    .args(["/C", "start", "vlc", &url])
+                    .spawn()
+            }
             #[cfg(target_os = "macos")]
-            { Command::new("open").args(["-a", "VLC", &url]).spawn() }
+            {
+                Command::new("open").args(["-a", "VLC", &url]).spawn()
+            }
             #[cfg(target_os = "linux")]
-            { Command::new("vlc").arg(&url).spawn() }
+            {
+                Command::new("vlc").arg(&url).spawn()
+            }
         }
-        "mpv" => {
-            Command::new("mpv").arg(&url).spawn()
-        }
+        "mpv" => Command::new("mpv").arg(&url).spawn(),
         _ => return Err("Unknown player".to_string()),
     };
-    
+
     match result {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("Failed to open player: {}", e)),
@@ -140,15 +170,33 @@ async fn save_sources(client: State<'_, TelegramClient>, data: String) -> Result
 
 /// List media from a specific source
 #[tauri::command]
-async fn list_media_from_source(client: State<'_, TelegramClient>, source_id: String, offset_id: i32, limit: i32) -> Result<Vec<MediaFile>, String> {
+async fn list_media_from_source(
+    client: State<'_, TelegramClient>,
+    source_id: String,
+    offset_id: i32,
+    limit: i32,
+) -> Result<Vec<MediaFile>, String> {
     let limit = if limit < 0 { 50 } else { limit as usize };
-    client.list_media_from_source(source_id, limit, offset_id).await
+    client
+        .list_media_from_source(source_id, limit, offset_id)
+        .await
 }
 
 /// Search chats to add as source
 #[tauri::command]
-async fn search_chats(client: State<'_, TelegramClient>, query: String) -> Result<Vec<MediaSource>, String> {
+async fn search_chats(
+    client: State<'_, TelegramClient>,
+    query: String,
+) -> Result<Vec<MediaSource>, String> {
     client.search_chats(query).await
+}
+
+/// Get all dialogs that potentially have media
+#[tauri::command]
+async fn get_dialogs_with_media(
+    client: State<'_, TelegramClient>,
+) -> Result<Vec<MediaSource>, String> {
+    client.get_dialogs_with_media().await
 }
 
 // ============================================================================
@@ -172,7 +220,7 @@ pub fn run() {
             // Clone for async tasks
             let client_init = client_for_init.clone();
             let client_server = client_for_server.clone();
-            
+
             // Initialize Telegram Client and start server in a single spawn
             // This ensures client is ready before server starts accepting requests
             tauri::async_runtime::spawn(async move {
@@ -182,7 +230,7 @@ pub fn run() {
                 } else {
                     println!("Telegram client initialized successfully");
                 }
-                
+
                 // 2. Start Axum Server after client is ready
                 server::start_server(client_server).await;
             });
@@ -205,7 +253,8 @@ pub fn run() {
             get_sources,
             save_sources,
             list_media_from_source,
-            search_chats
+            search_chats,
+            get_dialogs_with_media
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mirai Stream");

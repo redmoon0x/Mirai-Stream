@@ -5,11 +5,17 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TeleDrive</title>
+  <!-- Preconnect to external APIs for faster first requests -->
+  <link rel="preconnect" href="https://api.themoviedb.org">
+  <link rel="preconnect" href="https://image.tmdb.org">
+  <link rel="preconnect" href="https://www.omdbapi.com">
+  <link rel="preconnect" href="https://m.media-amazon.com">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
 </head>
+
 
 <body>
   <div id="app">
@@ -20,30 +26,7 @@
         <h1 class="logo">Mirai Stream</h1>
       </div>
       <div class="header-right">
-        <button id="theme-toggle" class="btn btn-icon" title="Toggle theme">
-          <svg id="theme-icon-dark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18"
-            height="18">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-          </svg>
-          <svg id="theme-icon-light" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18"
-            height="18" style="display: none;">
-            <circle cx="12" cy="12" r="5" />
-            <line x1="12" y1="1" x2="12" y2="3" />
-            <line x1="12" y1="21" x2="12" y2="23" />
-            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
-            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
-            <line x1="1" y1="12" x2="3" y2="12" />
-            <line x1="21" y1="12" x2="23" y2="12" />
-            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
-            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
-          </svg>
-        </button>
-        <div id="user-profile" class="user-profile" style="display: none;">
-          <img id="user-photo" src="" alt="Profile" class="user-photo">
-          <span id="user-name" class="user-name">User</span>
-        </div>
         <span id="status-indicator" class="status offline" style="display: none;">Disconnected</span>
-        <button id="logout-btn" class="btn btn-ghost" style="display: none;">Logout</button>
       </div>
     </header>
 
@@ -51,6 +34,15 @@
     <section id="auth-screen" class="screen">
       <div class="auth-container">
         <div class="auth-card">
+          <!-- Logo and Branding -->
+          <div class="auth-header">
+            <img src="logo.png" alt="Mirai Stream" class="auth-logo">
+            <h1 class="auth-brand">Mirai Stream</h1>
+            <p class="auth-tagline">Your Cloud Cinema</p>
+          </div>
+
+          <div class="auth-divider"></div>
+
           <h2 id="auth-title">Connect to Telegram</h2>
           <p id="auth-subtitle">Enter your phone number to get started</p>
 
@@ -58,9 +50,9 @@
           <div id="phone-step" class="auth-step">
             <div class="form-group">
               <label for="phone-input">Phone Number</label>
-              <input type="tel" id="phone-input" placeholder="+1234567890" autocomplete="off">
+              <input type="tel" id="phone-input" placeholder="+1 234 567 8900" autocomplete="off">
             </div>
-            <button id="phone-btn" class="btn btn-primary">Send Code</button>
+            <button id="phone-btn" class="btn btn-primary btn-auth">Send Code</button>
           </div>
 
           <!-- Code Step -->
@@ -69,7 +61,7 @@
               <label for="code-input">Verification Code</label>
               <input type="text" id="code-input" placeholder="12345" autocomplete="off" maxlength="6">
             </div>
-            <button id="code-btn" class="btn btn-primary">Verify</button>
+            <button id="code-btn" class="btn btn-primary btn-auth">Verify</button>
           </div>
 
           <!-- Password Step (2FA) -->
@@ -79,7 +71,7 @@
               <input type="password" id="password-input" placeholder="Your password" autocomplete="off">
               <p id="password-hint" class="hint"></p>
             </div>
-            <button id="password-btn" class="btn btn-primary">Submit</button>
+            <button id="password-btn" class="btn btn-primary btn-auth">Submit</button>
           </div>
 
           <div id="auth-error" class="error-message" style="display: none;"></div>
@@ -87,6 +79,15 @@
             <div class="spinner"></div>
             <span>Please wait...</span>
           </div>
+
+          <!-- Footer info -->
+          <p class="auth-footer">
+            <svg viewBox="0 0 24 24" fill="currentColor" width="14" height="14">
+              <path
+                d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z" />
+            </svg>
+            Secure connection via Telegram MTProto
+          </p>
         </div>
       </div>
     </section>
@@ -114,11 +115,9 @@
               <line x1="21" y1="21" x2="16.65" y2="16.65" />
             </svg>
           </button>
-          <button class="sidebar-item" id="add-source-btn" title="Sources">
+          <button class="sidebar-item" data-view="sources" title="Sources">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
-              <line x1="8" y1="21" x2="16" y2="21" />
-              <line x1="12" y1="17" x2="12" y2="21" />
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
             </svg>
           </button>
         </div>
@@ -131,7 +130,7 @@
             </svg>
           </button>
           <div class="sidebar-user" id="sidebar-user">
-            <div class="sidebar-user-avatar"></div>
+            <div class="sidebar-user-avatar" id="sidebar-user-initials"></div>
           </div>
         </div>
       </nav>
@@ -217,57 +216,160 @@
         </div>
 
         <!-- Search View (hidden by default) -->
-        <div id="search-view" class="content-section" style="display: none;">
-          <div class="search-header">
-            <input type="text" id="search-input" class="search-input-large" placeholder="Search movies...">
+        <div id="search-view" class="search-page" style="display: none;">
+          <div class="search-page__header">
+            <div class="search-bar">
+              <svg class="search-bar__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <input type="text" id="search-input" class="search-bar__input" placeholder="Movies, shows and more">
+            </div>
           </div>
-          <div id="search-results" class="content-row content-row--grid">
-            <!-- Search results -->
+          <div class="search-page__content">
+            <h2 class="search-page__title" id="search-section-title">Trending</h2>
+            <div id="search-results" class="search-page__grid">
+              <!-- Movie cards will be rendered here -->
+            </div>
+            <div id="search-empty" class="search-page__empty" style="display: none;">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="64" height="64">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <p>No results found</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sources View (hidden by default) -->
+        <div id="sources-view" class="sources-page" style="display: none;">
+          <div class="sources-page__content">
+            <!-- My Sources Section -->
+            <div class="sources-section">
+              <h2 class="sources-section__title">My Sources</h2>
+              <p class="sources-section__subtitle">Click on a source to browse its movies</p>
+              <div id="my-sources-grid" class="sources-grid">
+                <!-- Source cards will be rendered here -->
+              </div>
+              <div id="sources-empty" class="sources-empty" style="display: none;">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="48" height="48">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                </svg>
+                <p>No sources added yet</p>
+                <span>Search for groups, channels or contacts below to add them</span>
+              </div>
+            </div>
+
+            <!-- Discover Sources Section -->
+            <div class="sources-section sources-section--discover">
+              <div class="sources-section__header">
+                <div>
+                  <h2 class="sources-section__title">Discover Sources</h2>
+                  <p class="sources-section__subtitle">Groups, channels, and contacts with video files</p>
+                </div>
+                <div class="search-bar search-bar--sources">
+                  <svg class="search-bar__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="11" cy="11" r="8" />
+                    <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                  </svg>
+                  <input type="text" id="discover-search-input" class="search-bar__input"
+                    placeholder="Search chats to add...">
+                </div>
+                <button id="discover-sources-btn" class="btn btn-primary">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
+                    <path d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                  </svg>
+                  Discover Sources
+                </button>
+              </div>
+              <div id="discover-sources-loading" class="sources-loading" style="display: none;">
+                <div class="spinner"></div>
+                <p>Scanning your Telegram for media sources...</p>
+              </div>
+              <div id="discover-sources-grid" class="sources-grid">
+                <!-- Discovered sources will appear here -->
+              </div>
+            </div>
+          </div>
+
+          <!-- Source Movies View (shown when clicking a source) -->
+          <div id="source-movies-view" class="source-movies-view" style="display: none;">
+            <div class="source-movies-header">
+              <button id="source-movies-back" class="btn btn-back">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
+                  <polyline points="15 18 9 12 15 6" />
+                </svg>
+                Back
+              </button>
+              <h2 id="source-movies-title" class="source-movies-title">Source Name</h2>
+            </div>
+            <div id="source-movies-loading" class="sources-loading" style="display: none;">
+              <div class="spinner"></div>
+              <p>Loading movies...</p>
+            </div>
+            <div id="source-movies-grid" class="movie-poster-grid">
+              <!-- Movie cards will be rendered here -->
+            </div>
+          </div>
+        </div>
+
+        <!-- Settings View (hidden by default) -->
+        <div id="settings-view" class="settings-page" style="display: none;">
+          <div class="settings-page__content">
+            <h1 class="settings-page__title">Settings</h1>
+
+            <!-- User Profile Section -->
+            <div class="settings-section">
+              <div class="settings-user-card">
+                <div class="settings-user-avatar" id="settings-user-avatar"></div>
+                <div class="settings-user-info">
+                  <span class="settings-user-name" id="settings-user-name">User</span>
+                  <span class="settings-user-label">Telegram Account</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Appearance Section -->
+            <div class="settings-section">
+              <h2 class="settings-section__title">Appearance</h2>
+              <div class="settings-option" id="theme-toggle-option">
+                <div class="settings-option__info">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
+                    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                  </svg>
+                  <span>Dark Mode</span>
+                </div>
+                <label class="toggle-switch">
+                  <input type="checkbox" id="theme-toggle-checkbox">
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Account Section -->
+            <div class="settings-section">
+              <h2 class="settings-section__title">Account</h2>
+              <button id="logout-btn" class="settings-logout-btn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
+                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                  <polyline points="16 17 21 12 16 7" />
+                  <line x1="21" y1="12" x2="9" y2="12" />
+                </svg>
+                Logout
+              </button>
+            </div>
+
+            <!-- App Info -->
+            <div class="settings-section settings-section--footer">
+              <p class="settings-app-info">Mirai Stream v1.0.0</p>
+              <p class="settings-app-info">Powered by Telegram</p>
+            </div>
           </div>
         </div>
 
       </div>
     </section>
 
-    <!-- Player Screen (Separate screen, not modal) -->
-    <section id="player-screen" class="screen" style="display: none;">
-      <div class="player-header">
-        <button id="player-back" class="btn btn-back" title="Back to movies">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="24" height="24">
-            <polyline points="15 18 9 12 15 6"></polyline>
-          </svg>
-        </button>
-        <h3 class="player-header__title" id="player-title">Now Playing</h3>
-        <div class="player-header__actions">
-          <!-- Audio Track Selector -->
-          <div class="audio-track-selector" id="audio-track-container" style="display: none;">
-            <label for="audio-track-select">Audio:</label>
-            <select id="audio-track-select" class="audio-track-dropdown">
-              <option value="0">Default</option>
-            </select>
-          </div>
-          <button id="play-vlc" class="btn btn-secondary" title="Open in VLC (multi-audio support)">
-            <svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16">
-              <path d="M8 5v14l11-7z" />
-            </svg>
-            VLC
-          </button>
-          <button id="play-mpv" class="btn btn-secondary" title="Open in mpv (multi-audio support)">
-            <svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16">
-              <path d="M8 5v14l11-7z" />
-            </svg>
-            mpv
-          </button>
-          <button id="copy-url" class="btn btn-ghost">Copy URL</button>
-        </div>
-      </div>
-      <div class="player-main">
-        <video id="video-player" controls autoplay></video>
-      </div>
-      <div class="player-tip" id="player-tip" style="display: none;">
-        <span>💡 For multi-audio selection, use VLC or mpv player</span>
-      </div>
-    </section>
 
     <!-- Add Source Modal -->
     <div id="add-source-modal" class="modal" style="display: none;">
