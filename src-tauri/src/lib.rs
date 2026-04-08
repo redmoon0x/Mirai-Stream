@@ -10,6 +10,7 @@ extern crate objc;
 
 use tauri::State;
 
+mod imdb;
 mod server;
 mod telegram;
 
@@ -191,6 +192,14 @@ async fn search_chats(
     client.search_chats(query).await
 }
 
+/// Fetch movie/series details from IMDb by title query
+#[tauri::command]
+async fn get_movie_details(query: String) -> Result<Option<imdb::MovieDetails>, String> {
+    imdb::get_movie_poster(&query)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Get all dialogs that potentially have media
 #[tauri::command]
 async fn get_dialogs_with_media(
@@ -254,7 +263,8 @@ pub fn run() {
             save_sources,
             list_media_from_source,
             search_chats,
-            get_dialogs_with_media
+            get_dialogs_with_media,
+            get_movie_details
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mirai Stream");

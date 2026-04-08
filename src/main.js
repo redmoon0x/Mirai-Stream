@@ -19,10 +19,15 @@ let isLoading = false;
 let lastMessageId = 0;
 
 // ===========================================
-// OPTIMIZED MOVIE CACHE WITH TTL
+// OPTIMIZED MOVIE CACHE WITH TTL (L1 memory + L2 localStorage)
 // ===========================================
 
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours TTL for localStorage
+const CACHE_MEMORY_TTL_MS = 5 * 60 * 1000; // 5 minutes for in-memory
+const CACHE_LS_PREFIX = 'mirai_mc_';
+const CACHE_LS_MAX = 300; // max entries in localStorage
+
+// L1: fast in-memory cache
 const movieCache = new Map();
 
 // Request deduplication for in-flight movie info requests
@@ -49,40 +54,108 @@ const imageObserver = new IntersectionObserver((entries, observer) => {
 });
 
 /**
- * Get from cache with TTL check
+ * Get from cache — checks L1 memory first, then L2 localStorage
  */
 function getCacheItem(key) {
-    const item = movieCache.get(key);
-    if (!item) return null;
+    const now = Date.now();
 
-    // Check if expired
-    if (Date.now() - item.timestamp > CACHE_TTL_MS) {
+    // L1: in-memory (fast)
+    const memItem = movieCache.get(key);
+    if (memItem) {
+        if (now - memItem.timestamp < CACHE_MEMORY_TTL_MS) return memItem.data;
         movieCache.delete(key);
-        return null;
     }
-    return item.data;
+
+    // L2: localStorage (survives reload, 24h TTL)
+    try {
+        const raw = localStorage.getItem(CACHE_LS_PREFIX + key);
+        if (raw) {
+            const item = JSON.parse(raw);
+            if (now - item.timestamp < CACHE_TTL_MS) {
+                // Promote to L1
+                movieCache.set(key, { data: item.data, timestamp: now });
+                return item.data;
+            }
+            localStorage.removeItem(CACHE_LS_PREFIX + key);
+        }
+    } catch { /* localStorage unavailable */ }
+
+    return null;
 }
 
 /**
- * Set cache item with timestamp
+ * Set cache item — writes to L1 memory and L2 localStorage
  */
 function setCacheItem(key, data) {
-    movieCache.set(key, {
-        data,
-        timestamp: Date.now()
-    });
+    const now = Date.now();
+    movieCache.set(key, { data, timestamp: now });
+
+    // Only persist non-null results (null = API miss, no point storing long-term)
+    if (data !== null) {
+        try {
+            localStorage.setItem(CACHE_LS_PREFIX + key, JSON.stringify({ data, timestamp: now }));
+        } catch (e) {
+            // Storage full — evict oldest entries
+            evictOldestCacheEntries();
+            try { localStorage.setItem(CACHE_LS_PREFIX + key, JSON.stringify({ data, timestamp: now })); } catch { }
+        }
+    }
 }
 
 /**
- * Clear expired cache entries (called periodically)
+ * Evict oldest localStorage cache entries when storage is full
+ */
+function evictOldestCacheEntries() {
+    try {
+        const entries = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k?.startsWith(CACHE_LS_PREFIX)) {
+                try {
+                    const item = JSON.parse(localStorage.getItem(k));
+                    entries.push({ key: k, timestamp: item.timestamp });
+                } catch { localStorage.removeItem(k); }
+            }
+        }
+        // Remove oldest 20%
+        entries.sort((a, b) => a.timestamp - b.timestamp);
+        entries.slice(0, Math.max(1, Math.floor(entries.length * 0.2))).forEach(e => localStorage.removeItem(e.key));
+    } catch { }
+}
+
+/**
+ * Clear expired cache entries (L1 memory + L2 localStorage)
  */
 function cleanExpiredCache() {
     const now = Date.now();
+
+    // L1 cleanup
     for (const [key, item] of movieCache.entries()) {
-        if (now - item.timestamp > CACHE_TTL_MS) {
-            movieCache.delete(key);
-        }
+        if (now - item.timestamp > CACHE_MEMORY_TTL_MS) movieCache.delete(key);
     }
+
+    // L2 cleanup (cap at CACHE_LS_MAX entries)
+    try {
+        const entries = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k?.startsWith(CACHE_LS_PREFIX)) {
+                try {
+                    const item = JSON.parse(localStorage.getItem(k));
+                    if (now - item.timestamp > CACHE_TTL_MS) {
+                        localStorage.removeItem(k);
+                    } else {
+                        entries.push({ key: k, timestamp: item.timestamp });
+                    }
+                } catch { localStorage.removeItem(k); }
+            }
+        }
+        // Trim to max size
+        if (entries.length > CACHE_LS_MAX) {
+            entries.sort((a, b) => a.timestamp - b.timestamp);
+            entries.slice(0, entries.length - CACHE_LS_MAX).forEach(e => localStorage.removeItem(e.key));
+        }
+    } catch { }
 }
 
 // Clean cache every 10 minutes
@@ -192,9 +265,6 @@ const elements = {
     loadingMore: document.getElementById('loading-more'),
     emptyState: document.getElementById('empty-state'),
 
-    // Continue Watching
-    continueWatchingSection: document.getElementById('continue-watching-section'),
-    continueWatchingRow: document.getElementById('continue-watching-row'),
 
     // Home Sections
     latestReleasesRow: document.getElementById('latest-releases-row'),
@@ -714,7 +784,6 @@ function switchToSettingsView() {
     if (elements.searchView) elements.searchView.style.display = 'none';
     if (elements.sourcesView) elements.sourcesView.style.display = 'none';
     if (elements.heroBanner) elements.heroBanner.style.display = 'none';
-    if (elements.continueWatchingSection) elements.continueWatchingSection.style.display = 'none';
     if (elements.allMoviesSection) elements.allMoviesSection.style.display = 'none';
     const latestSection = document.getElementById('latest-releases-section');
     if (latestSection) latestSection.style.display = 'none';
@@ -994,71 +1063,228 @@ async function onSourceChange(sourceId) {
     activeSourceId = sourceId;
     sourcesConfig.active_source_id = sourceId;
 
+    // Cancel any in-progress background crawl before reloading
+    backgroundLoadAbort = true;
+
     // Reset media and reload
     mediaFiles = [];
     lastMessageId = 0;
     hasMoreFiles = true;
 
-    await loadMediaFiles(false);
+    await loadAllMedia();
     saveSources();
 }
 
+// ===========================================
+// INDEXING PROGRESS UI
+// ===========================================
+
+const indexingBar = {
+    el: null,
+    textEl: null,
+    countEl: null,
+    fillEl: null,
+
+    init() {
+        this.el      = document.getElementById('indexing-bar');
+        this.textEl  = document.getElementById('indexing-bar-text');
+        this.countEl = document.getElementById('indexing-bar-count');
+        this.fillEl  = document.getElementById('indexing-bar-fill');
+    },
+
+    show(text = 'Indexing sources...') {
+        if (!this.el) this.init();
+        if (this.textEl) this.textEl.textContent = text;
+        if (this.countEl) this.countEl.textContent = '';
+        if (this.fillEl) this.fillEl.style.width = '0%';
+        if (this.el) this.el.style.display = 'block';
+    },
+
+    update(text, loaded, total) {
+        if (!this.el) return;
+        if (this.textEl) this.textEl.textContent = text;
+        if (this.countEl) this.countEl.textContent = total ? `${loaded} / ${total}` : `${loaded} files`;
+        if (this.fillEl && total) this.fillEl.style.width = `${Math.min(100, (loaded / total) * 100)}%`;
+    },
+
+    hide() {
+        if (!this.el) return;
+        this.el.style.opacity = '0';
+        this.el.style.transition = 'opacity 0.4s ease';
+        setTimeout(() => {
+            if (this.el) { this.el.style.display = 'none'; this.el.style.opacity = ''; }
+        }, 420);
+    }
+};
+
+// ===========================================
+// SOURCE PAGE FETCHER
+// ===========================================
+
 /**
- * Load media from ALL sources combined
+ * Fetch one page of media files from a source
+ */
+async function fetchSourcePage(sourceId, offsetId, limit) {
+    if (sourceId === 'me') {
+        return await invoke('list_media', { offsetId, limit });
+    }
+    return await invoke('list_media_from_source', { sourceId, offsetId, limit });
+}
+
+// ===========================================
+// LOAD ALL MEDIA (FULL PAGINATION)
+// ===========================================
+
+const PAGE_SIZE = 50;        // files per API call
+const MAX_PER_SOURCE = 1000; // safety cap — prevents infinite loop on huge channels
+
+let backgroundLoadAbort = false; // set to true to cancel in-progress background fetch
+
+/**
+ * Merge new files into global mediaFiles, deduplicate, re-render incrementally.
+ * Called after each background page arrives.
+ */
+let _renderScheduled = false;
+function scheduleGridUpdate(newFiles) {
+    // Merge into global list
+    newFiles.forEach(f => {
+        // Only add if not already present by message_id + source
+        const exists = mediaFiles.some(
+            m => m.message_id === f.message_id && m.sourceId === f.sourceId
+        );
+        if (!exists) mediaFiles.push(f);
+    });
+
+    // Re-sort and deduplicate
+    mediaFiles.sort((a, b) => b.message_id - a.message_id);
+    mediaFiles = deduplicateMediaFiles(mediaFiles);
+
+    // Debounce re-render: at most once every 1.5s during background load
+    if (!_renderScheduled) {
+        _renderScheduled = true;
+        setTimeout(() => {
+            _renderScheduled = false;
+            renderMovieGrid();
+        }, 1500);
+    }
+}
+
+/**
+ * Load media from ALL sources with full pagination.
+ *
+ * Phase 1 (fast): Fetch first PAGE_SIZE files from every source simultaneously,
+ *                 render immediately so the user sees something right away.
+ * Phase 2 (background): Paginate remaining files per source, appending to the
+ *                 grid as each page arrives. Shows indexing progress bar.
  */
 async function loadAllMedia() {
     if (isLoading) return;
-
     isLoading = true;
+    backgroundLoadAbort = false;
     elements.loadingMore.style.display = 'flex';
-
-    const BATCH_SIZE_PER_SOURCE = 12;
+    indexingBar.show('Loading sources...');
 
     try {
-        let allFiles = [];
-
-        // Load from each source
-        for (const source of sourcesConfig.sources) {
-            try {
-                let files;
-                if (source.id === 'me') {
-                    files = await invoke('list_media', {
-                        offsetId: 0,
-                        limit: BATCH_SIZE_PER_SOURCE
-                    });
-                } else {
-                    files = await invoke('list_media_from_source', {
-                        sourceId: source.id,
-                        offsetId: 0,
-                        limit: BATCH_SIZE_PER_SOURCE
-                    });
-                }
-
-                // Add source info to each file for display
+        // ── Phase 1: first page from every source in parallel ──────────────
+        const firstPageResults = await Promise.allSettled(
+            sourcesConfig.sources.map(async (source) => {
+                const files = await fetchSourcePage(source.id, 0, PAGE_SIZE);
                 files.forEach(f => f.sourceId = source.id);
-                allFiles = [...allFiles, ...files];
-            } catch (error) {
-                console.error(`Failed to load from source ${source.name}:`, error);
+                return { source, files };
+            })
+        );
+
+        let allFiles = [];
+        // Track per-source pagination state for Phase 2
+        const sourceStates = [];
+
+        for (const result of firstPageResults) {
+            if (result.status !== 'fulfilled') {
+                console.warn('Source failed on first page:', result.reason);
+                continue;
             }
+            const { source, files } = result.value;
+            allFiles = [...allFiles, ...files];
+
+            const exhausted = files.length < PAGE_SIZE;
+            sourceStates.push({
+                source,
+                lastId: files.length > 0 ? files[files.length - 1].message_id : 0,
+                fetched: files.length,
+                exhausted
+            });
         }
 
-        // Sort by most recent (assuming higher message_id = newer)
+        // Sort, deduplicate, render first batch immediately
         allFiles.sort((a, b) => b.message_id - a.message_id);
-
-        // Use new improved deduplication with series support and quality comparison
-        const deduplicatedFiles = deduplicateMediaFiles(allFiles);
-
-        mediaFiles = deduplicatedFiles;
-        hasMoreFiles = false; // For simplicity, no pagination when loading all
-
+        mediaFiles = deduplicateMediaFiles(allFiles);
         renderMovieGrid();
         renderHeroBanner();
-    } catch (error) {
-        console.error('Load error:', error);
-    }
 
-    isLoading = false;
-    elements.loadingMore.style.display = 'none';
+        elements.loadingMore.style.display = 'none';
+        isLoading = false;
+
+        // ── Phase 2: background pagination ────────────────────────────────
+        const pending = sourceStates.filter(s => !s.exhausted);
+        if (pending.length === 0) {
+            indexingBar.hide();
+            return;
+        }
+
+        let totalFetched = mediaFiles.length;
+        indexingBar.update('Indexing all files...', totalFetched, null);
+
+        // Process all pending sources concurrently, page by page
+        await Promise.allSettled(pending.map(async (state) => {
+            const { source } = state;
+
+            while (!state.exhausted && state.fetched < MAX_PER_SOURCE) {
+                if (backgroundLoadAbort) return;
+
+                let page;
+                try {
+                    page = await fetchSourcePage(source.id, state.lastId, PAGE_SIZE);
+                    page.forEach(f => f.sourceId = source.id);
+                } catch (e) {
+                    console.warn(`Page fetch failed for ${source.name}:`, e);
+                    break;
+                }
+
+                if (page.length === 0) { state.exhausted = true; break; }
+
+                state.lastId = page[page.length - 1].message_id;
+                state.fetched += page.length;
+                totalFetched += page.length;
+
+                scheduleGridUpdate(page);
+                indexingBar.update(
+                    `Indexing "${source.name}"...`,
+                    mediaFiles.length,
+                    null
+                );
+
+                if (page.length < PAGE_SIZE) { state.exhausted = true; break; }
+
+                // Small yield so Telegram API isn't hammered
+                await new Promise(r => setTimeout(r, 120));
+            }
+        }));
+
+        // Final render to catch anything missed by debounce
+        if (!backgroundLoadAbort) {
+            renderMovieGrid();
+            indexingBar.update('Done', mediaFiles.length, mediaFiles.length);
+            setTimeout(() => indexingBar.hide(), 1500);
+        } else {
+            indexingBar.hide();
+        }
+
+    } catch (error) {
+        console.error('loadAllMedia error:', error);
+        elements.loadingMore.style.display = 'none';
+        isLoading = false;
+        indexingBar.hide();
+    }
 }
 
 /**
@@ -1554,7 +1780,7 @@ async function renderHeroBanner() {
     if (elements.heroDescription) elements.heroDescription.textContent = 'Loading movie info...';
     if (elements.heroGenres) elements.heroGenres.innerHTML = '';
 
-    // Fetch movie data (TMDB primary, OMDB fallback)
+    // Fetch movie data via IMDb Rust backend
     const movieData = await searchMovieInfo(featuredFile.file_name);
     featuredMovieData = { file: featuredFile, omdb: movieData };
 
@@ -1575,11 +1801,13 @@ async function renderHeroBanner() {
             ).join('');
         }
 
-        // Set backdrop (Prioritize landscape backdrop, fallback to poster)
+        // Set backdrop image
         const backdropUrl = movieData.Backdrop || getPosterUrl(movieData, featuredFile);
         if (backdropUrl && elements.heroBackdrop) {
             elements.heroBackdrop.style.backgroundImage = `url(${backdropUrl})`;
         }
+        // Set hero trailer video
+        setHeroTrailer(movieData.TrailerStreams || []);
     }
 
     // Render thumbnail carousel (first 6 movies)
@@ -1718,7 +1946,205 @@ async function selectHeroMovie(messageId, fileName) {
         if (backdropUrl) {
             elements.heroBackdrop.style.backgroundImage = `url(${backdropUrl})`;
         }
+        setHeroTrailer(movieData.TrailerStreams || []);
     }
+}
+
+/**
+ * Set or clear the hero banner trailer video
+ */
+// HLS instance trackers so we can destroy old ones before creating new
+let _heroHls = null;
+let _detailHls = null;
+
+/**
+ * Attach a trailer stream to a <video> element using hls.js for HLS,
+ * or native src for MP4. Destroys any previous HLS instance on that slot.
+ * @param {HTMLVideoElement} videoEl
+ * @param {string} url
+ * @param {'hero'|'detail'} slot
+ * @param {Function} onReady - called when video can play
+ * @param {Function} onFail  - called on error
+ */
+function attachTrailer(videoEl, url, slot, onReady, onFail) {
+    // Destroy previous HLS instance for this slot
+    if (slot === 'hero' && _heroHls)   { _heroHls.destroy();  _heroHls = null; }
+    if (slot === 'detail' && _detailHls) { _detailHls.destroy(); _detailHls = null; }
+
+    const isHls = url.includes('.m3u8') || url.includes('application/x-mpegURL');
+
+    if (isHls && typeof Hls !== 'undefined' && Hls.isSupported()) {
+        const hls = new Hls({ autoStartLoad: true, startLevel: -1 });
+        if (slot === 'hero') _heroHls = hls; else _detailHls = hls;
+        hls.loadSource(url);
+        hls.attachMedia(videoEl);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            videoEl.play().catch(() => {});
+            onReady?.();
+        });
+        hls.on(Hls.Events.ERROR, (_, data) => {
+            if (data.fatal) { hls.destroy(); onFail?.(); }
+        });
+    } else if (videoEl.canPlayType('application/vnd.apple.mpegurl') && isHls) {
+        // Native HLS (Safari)
+        videoEl.src = url;
+        videoEl.addEventListener('canplay', onReady, { once: true });
+        videoEl.addEventListener('error', onFail, { once: true });
+        videoEl.play().catch(() => {});
+    } else {
+        // Plain MP4 / other
+        videoEl.src = url;
+        videoEl.addEventListener('canplay', onReady, { once: true });
+        videoEl.addEventListener('error', onFail, { once: true });
+        videoEl.play().catch(() => {});
+    }
+}
+
+function setHeroTrailer(trailerStreams) {
+    const heroBanner = document.getElementById('hero-banner');
+    const heroVideo = document.getElementById('hero-video');
+    if (!heroVideo) return;
+
+    // Prefer HLS HD, then any HLS, then MP4
+    const stream = trailerStreams.find(t => t.definition === 'HD')
+        ?? trailerStreams.find(t => t.mime_type?.includes('mpegURL') || t.url?.includes('.m3u8'))
+        ?? trailerStreams.find(t => t.mime_type?.includes('mp4'))
+        ?? trailerStreams[0];
+
+    if (stream?.url) {
+        attachTrailer(
+            heroVideo, stream.url, 'hero',
+            () => { heroVideo.classList.add('loaded'); heroBanner?.classList.add('has-trailer'); },
+            () => { heroVideo.classList.remove('loaded'); heroBanner?.classList.remove('has-trailer'); }
+        );
+    } else {
+        if (_heroHls) { _heroHls.destroy(); _heroHls = null; }
+        heroVideo.removeAttribute('src');
+        heroVideo.classList.remove('loaded');
+        heroBanner?.classList.remove('has-trailer');
+    }
+}
+
+// ===========================================
+// MOVIE DETAIL MODAL
+// ===========================================
+
+let detailModalFile = null;
+
+async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
+    const modal = document.getElementById('detail-modal');
+    if (!modal) {
+        openPlayerScreen(messageId, fileName, sourceIdOverride);
+        return;
+    }
+
+    detailModalFile = { messageId, fileName, sourceIdOverride };
+
+    // Reset state
+    const detailTrailer = document.getElementById('detail-trailer');
+    const detailHeroImg = document.getElementById('detail-hero-img');
+    const detailTitle = document.getElementById('detail-title');
+    const detailMeta = document.getElementById('detail-meta');
+    const detailPlot = document.getElementById('detail-plot');
+    const detailDirectorsRow = document.getElementById('detail-directors-row');
+    const detailDirectors = document.getElementById('detail-directors');
+    const detailCastSection = document.getElementById('detail-cast-section');
+    const detailCastRow = document.getElementById('detail-cast-row');
+
+    const { title: extractedTitle } = extractMovieTitle(fileName);
+    if (detailTitle) detailTitle.textContent = extractedTitle;
+    if (detailMeta) detailMeta.innerHTML = '';
+    if (detailPlot) detailPlot.textContent = 'Loading...';
+    if (detailDirectorsRow) detailDirectorsRow.style.display = 'none';
+    if (detailCastSection) detailCastSection.style.display = 'none';
+    if (detailTrailer) { detailTrailer.removeAttribute('src'); detailTrailer.classList.remove('loaded'); }
+    if (detailHeroImg) detailHeroImg.style.backgroundImage = '';
+
+    modal.style.display = 'flex';
+    document.body.style.overflow = 'hidden';
+
+    // Fetch movie data
+    const file = mediaFiles.find(f => f.message_id === messageId);
+    const movieData = await searchMovieInfo(fileName);
+
+    if (detailTitle) detailTitle.textContent = movieData?.Title || extractedTitle;
+
+    // Hero image (backdrop or poster)
+    const heroUrl = movieData?.Backdrop || movieData?.Poster || getPosterUrl(movieData, file);
+    if (heroUrl && detailHeroImg) {
+        detailHeroImg.style.backgroundImage = `url(${heroUrl})`;
+    }
+
+    // Trailer video
+    if (detailTrailer && movieData?.TrailerStreams?.length) {
+        const stream = movieData.TrailerStreams.find(t => t.definition === 'HD')
+            ?? movieData.TrailerStreams.find(t => t.mime_type?.includes('mpegURL') || t.url?.includes('.m3u8'))
+            ?? movieData.TrailerStreams.find(t => t.mime_type?.includes('mp4'))
+            ?? movieData.TrailerStreams[0];
+        if (stream?.url) {
+            attachTrailer(
+                detailTrailer, stream.url, 'detail',
+                () => detailTrailer.classList.add('loaded'),
+                () => {}
+            );
+        }
+    }
+
+    // Meta row
+    if (detailMeta) {
+        const parts = [];
+        if (movieData?.Year) parts.push(`<span>${movieData.Year}</span>`);
+        if (movieData?.imdbRating && movieData.imdbRating !== 'N/A')
+            parts.push(`<span class="meta-rating">⭐ ${movieData.imdbRating}</span>`);
+        if (movieData?.Genre)
+            movieData.Genre.split(',').slice(0, 3).forEach(g =>
+                parts.push(`<span class="meta-badge">${g.trim()}</span>`)
+            );
+        detailMeta.innerHTML = parts.join('');
+    }
+
+    // Plot
+    if (detailPlot) detailPlot.textContent = movieData?.Plot || 'No description available.';
+
+    // Directors
+    if (detailDirectorsRow && detailDirectors && movieData?.Directors?.length) {
+        detailDirectors.textContent = movieData.Directors.join(', ');
+        detailDirectorsRow.style.display = 'flex';
+    }
+
+    // Cast
+    if (detailCastSection && detailCastRow && movieData?.FullCast?.length) {
+        detailCastRow.innerHTML = movieData.FullCast.slice(0, 12).map(actor => `
+            <div class="cast-card">
+                ${actor.headshot_url
+                    ? `<img class="cast-card__img" src="${actor.headshot_url}" alt="${escapeHtml(actor.name)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';">
+                       <div class="cast-card__placeholder" style="display:none;">${escapeHtml(actor.name.charAt(0))}</div>`
+                    : `<div class="cast-card__placeholder">${escapeHtml(actor.name.charAt(0))}</div>`
+                }
+                <span class="cast-card__name">${escapeHtml(actor.name)}</span>
+                ${actor.role ? `<span class="cast-card__role">${escapeHtml(actor.role)}</span>` : ''}
+            </div>
+        `).join('');
+        detailCastSection.style.display = 'block';
+    }
+}
+
+function closeDetailModal() {
+    const modal = document.getElementById('detail-modal');
+    if (!modal) return;
+    modal.style.display = 'none';
+    document.body.style.overflow = '';
+
+    // Stop trailer and destroy HLS
+    const detailTrailer = document.getElementById('detail-trailer');
+    if (_detailHls) { _detailHls.destroy(); _detailHls = null; }
+    if (detailTrailer) {
+        detailTrailer.pause();
+        detailTrailer.removeAttribute('src');
+        detailTrailer.classList.remove('loaded');
+    }
+
+    detailModalFile = null;
 }
 
 // ===========================================
@@ -1854,19 +2280,24 @@ async function checkAuthOnStart() {
 async function onAuthReady() {
     updateStatus('online', 'Connected');
     elements.authScreen.style.display = 'none';
-    elements.mainScreen.style.display = 'flex';
+
+    // Show full-screen loading skeleton immediately, before heavy work
+    const appSkeleton = document.getElementById('app-loading-skeleton');
+    if (appSkeleton) appSkeleton.style.display = 'flex';
 
     // Load sources from Telegram
     await loadSources();
 
-    // Load watch progress from Telegram
-    await loadWatchProgress();
-
     // Load media files from ALL sources combined
     await loadAllMedia();
 
-    // Render Continue Watching
-    renderContinueWatching();
+    // Reveal the real UI and hide skeleton
+    if (appSkeleton) {
+        appSkeleton.style.opacity = '0';
+        appSkeleton.style.transition = 'opacity 0.3s ease';
+        setTimeout(() => { appSkeleton.style.display = 'none'; appSkeleton.style.opacity = ''; }, 320);
+    }
+    elements.mainScreen.style.display = 'flex';
 
     loadUserProfile();
 }
@@ -2123,16 +2554,8 @@ function escapeHtml(text) {
 }
 
 // ===========================================
-// MOVIE API INTEGRATION (TMDB Primary + OMDB Fallback)
+// MOVIE API INTEGRATION (IMDb via Rust Backend)
 // ===========================================
-
-const TMDB_API_KEY = '5ce9d50b730d33e675c7b5430cea4b52';
-const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
-const TMDB_IMAGE_BASE = 'https://image.tmdb.org/t/p/w500';
-const TMDB_BACKDROP_BASE = 'https://image.tmdb.org/t/p/w1280';
-
-const OMDB_API_KEY = 'e0fcddee';
-const OMDB_BASE_URL = 'https://www.omdbapi.com';
 
 /**
  * Improved movie title extraction from filename
@@ -2141,35 +2564,48 @@ function extractMovieTitle(filename) {
     let title = filename;
 
     // Remove file extension
-    title = title.replace(/\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v)$/i, '');
+    title = title.replace(/\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|vob|rmvb|rm|3gp)$/i, '');
 
-    // Extract year FIRST - before any cleaning that might remove it
-    const yearMatch = title.match(/\b(19|20)\d{2}\b/);
-    const year = yearMatch ? yearMatch[0] : null;
+    // Strip ALL emojis first (before any other processing) - comprehensive Unicode emoji range
+    title = title.replace(/[\u{1F000}-\u{1FFFF}]|[\u{2600}-\u{27BF}]|[\u{2B00}-\u{2BFF}]|[\u{FE00}-\u{FEFF}]|[\u{1F900}-\u{1F9FF}]|[\uD800-\uDBFF][\uDC00-\uDFFF]/gu, '');
 
-    // Remove year from title to help cleanup
+    // Take only first meaningful part before channel-style separators
+    const parts = title.split(/[+|@~]/);
+    title = parts[0].trim();
+
+    // Remove URLs (before separator cleanup)
+    title = title.replace(/(?:https?:\/\/)?(?:www\.)\S+/gi, '');
+    title = title.replace(/\bwww\.[^\s.]+\.[^\s]+/gi, '');
+
+    // Extract year BEFORE cleanup that might remove it
+    // Only treat it as a year if followed by noise tokens (not if it's mid-title like "2001: A Space Odyssey")
+    const yearMatch = title.match(/(?<=[._\s\[(])((?:19|20)\d{2})(?=[._\s\])-]|$)/);
+    const year = yearMatch ? yearMatch[1] : null;
+
+    // Remove year from title only when surrounded by separators/noise (not mid-word)
     if (year) {
-        title = title.replace(year, ' ');
+        title = title.replace(new RegExp(`(?<=[._\\s\\[(])${year}(?=[._\\s\\])-]|$)`, ''), ' ');
     }
 
-    // Remove common release group patterns at end
-    title = title.replace(/[-.]?(XDMovi|YIFY|YTS|RARBG|SPARKS|GECKOS|FGT|EVO|AMZN|NF|WEB).*$/i, '');
+    // Remove release group suffixes at end (order matters — do this before general pattern stripping)
+    title = title.replace(/[-.\s]+(YIFY|YTS(?:\.MX|\.AG)?|RARBG|SPARKS|GECKOS|FGT|EVO|NTb|NTG|CMRG|FLEET|BLOW|SiGMA|AGLET|Pahe|PSA|QxR|USURY|Yamraaj|XDMovi|MoviesMod|DesireMovies|9xMovies|HDHub4u|FilmyZilla|Vegamovies|TamilRockers|Tamilmv|MoviesDA|1TamilMV|Bolly4u|Khatrimaza|WorldFree4u|Filmywap|Mp4moviez|Coolmoviez|Rdxhd|Movierulz|Jalshamoviez|Downloadhub|Skymovieshd|Cinemavilla|Moviesda|Isaimini|Tamilyogi|Gomovies|SSR|GalaxyRG|MkvCage|MkvHub|MkvKing|Tigole|YIFY|FraMeSToR|LAZYCUNTS|TOMMY|HANDJOB)[-.\s].*$/gi, '');
 
     const patterns = [
-        /\(\s*\)/g,                                                   // Empty parentheses ( )
-        /\([^)]*$/g,                                                  // Unclosed parentheses at end (e.g. "(D")
-        /\[.*?\]/g,                                                    // [anything]
-        /\{.*?\}/g,                                                    // {anything}
-        /\b(S\d{1,2}E\d{1,2}|Season\s?\d+|Episode\s?\d+)\b/gi,        // Series patterns
-        /\b(1080|720|480|2160|4K|UHD|HDR|HDR10|SDR)p?\b/gi,          // Quality (optional 'p' to catch 1080 etc)
-        /\b(BluRay|BRRip|BDRip|WEBRip|WEB-DL|WEBDL|HDTV|DVDRip|DVDScr|HDRip|HQ)\b/gi,  // Source
-        /\b(x264|x265|H\.?264|H\.?265|HEVC|AVC|XviD|DivX|AV1)\b/gi,  // Codec
-        /\b(AAC|AC3|DTS|FLAC|MP3|EAC3|TrueHD|Atmos|DD\+?5\.?1|DDP?\d\.?\d?)\b/gi,  // Audio
-        /\b(Dual|Multi|Audio|Subs?|Subtitles?|English|Hindi|Tamil|Telugu|Kannada|Malayalam|Korean|Japanese)\b/gi,
-        /\b(Extended|Unrated|Directors?\.?Cut|Theatrical|Remastered|IMAX)\b/gi,
-        /\b(PROPER|REPACK|REAL|INTERNAL)\b/gi,
-        /\b(Yamraaj|XDMovi|MoviesMod|Pahe|PSA|QxR|USURY)\b/gi,        // Common release tags
-        /www\.[^\s]+/gi,                                             // URLs
+        /\(\s*\)/g,                                                           // Empty parentheses
+        /\([^)]*$/g,                                                          // Unclosed parentheses at end
+        /\[.*?\]/g,                                                            // [anything]
+        /\{.*?\}/g,                                                            // {anything}
+        /\b(S\d{1,2}E\d{1,2}(?:-?E?\d{1,2})?|Season\s?\d+|Episode\s?\d+)\b/gi,  // Series patterns
+        /\b(2160|1080|720|480|4K|UHD|HDR10\+?|HDR|SDR|DV|Dolby\.?Vision)\b/gi,  // Quality
+        /\b(BluRay|BRRip|BDRip|WEBRip|WEB-DL|WEBDL|HDTV|DVDRip|DVDScr|HDRip|HQ|AMZN|NF|DSNP|HMAX|ATVP|PCOK|HULU|STV)\b/gi,  // Source
+        /\b(x\.?264|x\.?265|H\.?264|H\.?265|HEVC|AVC|XviD|DivX|AV1|VP9|10bit|8bit|Hi10P)\b/gi,  // Codec
+        /\b(AAC|AC3|DTS(?:-HD|-MA|-X)?|FLAC|MP3|EAC3|TrueHD|Atmos|DD\+?5\.?1|DDP?\d\.?\d?|MA\.\d\.\d)\b/gi,  // Audio
+        // Language tags ONLY when appearing as standalone noise tokens (after a separator), not as part of a title
+        /(?<=[._\s\[-])(Dual|Multi|ESub|ESubs|Subs?|Subtitles?|English|Hindi|Tamil|Telugu|Kannada|Malayalam|Bengali|Punjabi|Marathi|Korean|Japanese|Chinese|Arabic|Spanish|French|German|Italian|Portuguese|Russian|Turkish|Thai|Vietnamese)(?=[._\s\]-]|$)/gi,
+        /\b(Extended|Unrated|Directors?\.?Cut|Theatrical|Remastered|IMAX|Open\.?Matte|Hybrid)\b/gi,
+        /\b(PROPER|REPACK|REAL|INTERNAL|READNFO|RETAIL|EXTENDED|COMPLETE|REMUX)\b/gi,
+        /\b(p\d{3,4})\b/gi,                                                   // p1080, p720 etc
+        /-\s*$/, // Trailing dash
     ];
 
     for (const pattern of patterns) {
@@ -2181,20 +2617,21 @@ function extractMovieTitle(filename) {
     title = title.replace(/\s+/g, ' ');
     title = title.trim();
 
-    // Remove specific trailing 3-4 digit numbers (likely resolution fragments like 108)
-    title = title.replace(/\s\d{3,4}$/, '');
-    title = title.trim();
+    // Remove trailing isolated digits (resolution fragments like "108" or "72")
+    title = title.replace(/\s+\d{2,4}$/, '').trim();
 
-    // Take only first meaningful part (before weird characters)
-    const parts = title.split(/[+|]/);
-    title = parts[0].trim();
+    // Remove remaining lone special chars at end
+    title = title.replace(/[\s\-_.,;:!?()[\]{}]+$/, '').trim();
 
-    // Limit length
-    if (title.length > 40) {
-        title = title.substring(0, 40).trim();
+    // Capitalize properly (title case) — helps API matching
+    title = title.replace(/\b\w/g, c => c.toUpperCase());
+
+    // Limit length — 60 chars to accommodate long valid titles
+    if (title.length > 60) {
+        title = title.substring(0, 60).trim();
     }
 
-    return { title, year }; // Return extracted year too
+    return { title, year };
 }
 
 // ===========================================
@@ -2509,132 +2946,160 @@ function compareFileQuality(file1, file2) {
 }
 
 /**
- * Search TMDB API (primary) - with TTL cache
+ * Search IMDb via Rust backend - with TTL cache
+ * Returns a normalized movieData object with the same shape used throughout the UI.
  */
-async function searchTMDB(title, year = null) {
+async function searchIMDb(title) {
     if (!title) return null;
 
-    const cacheKey = `tmdb_${title.toLowerCase()}_${year || ''}`;
+    const cacheKey = `imdb_${title.toLowerCase()}`;
 
-    // Check TTL-based cache first
     const cached = getCacheItem(cacheKey);
-    if (cached !== null) {
-        return cached;
-    }
+    if (cached !== null) return cached;
 
     try {
-        let url = `${TMDB_BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(title)}`;
-        if (year) url += `&year=${year}`;
-
-        const response = await fetch(url);
-        if (!response.ok) throw new Error('TMDB API error');
-
-        const data = await response.json();
-
-        if (data.results && data.results.length > 0) {
-            const movie = data.results[0];
-            const result = {
-                Title: movie.title,
-                Year: movie.release_date?.split('-')[0] || '',
-                Plot: movie.overview,
-                Poster: movie.poster_path ? `${TMDB_IMAGE_BASE}${movie.poster_path}` : null,
-                Backdrop: movie.backdrop_path ? `${TMDB_BACKDROP_BASE}${movie.backdrop_path}` : null,
-                imdbRating: movie.vote_average?.toFixed(1),
-                Genre: '',
-                source: 'tmdb'
-            };
-            setCacheItem(cacheKey, result);
-            return result;
+        const response = await fetch(`${BACKEND_URL}/movie/${encodeURIComponent(title)}`);
+        if (!response.ok) {
+            // Don't cache 404s — a different variant might succeed
+            return null;
         }
 
-        // Cache null results to avoid repeated API calls for unknown movies
-        setCacheItem(cacheKey, null);
-        return null;
+        const d = await response.json();
+        if (!d || d.error) {
+            return null;
+        }
+
+        const result = {
+            Title: d.title,
+            Year: d.year ? String(d.year) : '',
+            Plot: d.plot || '',
+            Poster: d.poster_url || null,
+            Backdrop: d.banner_url || null,
+            imdbRating: d.rating ? String(d.rating) : '',
+            Genre: Array.isArray(d.genres) ? d.genres.join(', ') : '',
+            Cast: d.cast || '',
+            Directors: Array.isArray(d.directors) ? d.directors : [],
+            FullCast: Array.isArray(d.full_cast) ? d.full_cast : [],
+            TrailerStreams: Array.isArray(d.trailer_streams) ? d.trailer_streams : [],
+            imdbID: d.imdb_id,
+            source: 'imdb'
+        };
+
+        setCacheItem(cacheKey, result);
+        return result;
     } catch (error) {
-        console.error('TMDB API error:', error);
+        console.error('IMDb API error:', error);
         return null;
     }
 }
 
 /**
- * Search OMDB API (fallback) - with TTL cache
+ * Normalize a raw candidate string into a clean title for querying
  */
-async function searchOMDB(title) {
-    if (!title) return null;
-
-    const cacheKey = `omdb_${title.toLowerCase()}`;
-
-    // Check TTL-based cache first
-    const cached = getCacheItem(cacheKey);
-    if (cached !== null) {
-        return cached;
-    }
-
-    try {
-        const response = await fetch(
-            `${OMDB_BASE_URL}?apikey=${OMDB_API_KEY}&t=${encodeURIComponent(title)}&type=movie`
-        );
-        const data = await response.json();
-
-        if (data.Response === 'True') {
-            data.source = 'omdb';
-            setCacheItem(cacheKey, data);
-            return data;
-        }
-
-        // Try search
-        const searchResponse = await fetch(
-            `${OMDB_BASE_URL}?apikey=${OMDB_API_KEY}&s=${encodeURIComponent(title)}&type=movie`
-        );
-        const searchData = await searchResponse.json();
-
-        if (searchData.Response === 'True' && searchData.Search?.length > 0) {
-            const firstResult = searchData.Search[0];
-            const detailResponse = await fetch(
-                `${OMDB_BASE_URL}?apikey=${OMDB_API_KEY}&i=${firstResult.imdbID}`
-            );
-            const detailData = await detailResponse.json();
-
-            if (detailData.Response === 'True') {
-                detailData.source = 'omdb';
-                setCacheItem(cacheKey, detailData);
-                return detailData;
-            }
-        }
-
-        // Cache null to avoid repeated lookups for unknown titles
-        setCacheItem(cacheKey, null);
-        return null;
-    } catch (error) {
-        console.error('OMDB API error:', error);
-        return null;
-    }
+function normalizeCandidate(raw) {
+    return raw
+        .replace(/[._]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .replace(/[\s\-_.,;:!?()[\]{}]+$/, '')
+        .replace(/\b\w/g, c => c.toUpperCase())
+        .trim();
 }
 
 /**
- * Search movie info - TMDB first, then OMDB fallback
- * Includes request deduplication to prevent duplicate API calls
+ * Build all title variants to try, using multiple independent extraction strategies
+ * on both the cleaned title and the raw filename.
+ * @param {string} cleanedTitle - Output of extractMovieTitle
+ * @param {string} year - Extracted year (or null)
+ * @param {string} rawFilename - Original filename
  */
-async function searchMovieInfo(filename) {
+function buildTitleVariants(cleanedTitle, year, rawFilename = '') {
+    const candidates = [];
+
+    // --- Strategy 1: cleaned title (full + progressively shorter) ---
+    const t = cleanedTitle.trim();
+    candidates.push(t);
+    const words = t.split(' ');
+    if (words.length > 4) candidates.push(words.slice(0, 4).join(' '));
+    if (words.length > 3) candidates.push(words.slice(0, 3).join(' '));
+    if (words.length > 2) candidates.push(words.slice(0, 2).join(' '));
+
+    // --- Strategy 2: raw filename split at first quality/noise token ---
+    if (rawFilename) {
+        const noExt = rawFilename.replace(/\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|vob|rmvb|rm|3gp)$/i, '');
+
+        // Cut at first quality/source/codec token
+        const noisePattern = /[\s._\-[\(](2160p?|1080p?|720p?|480p?|4K|UHD|BluRay|BRRip|BDRip|WEBRip|WEB[-.]?DL|HDTV|DVDRip|HEVC|x264|x265|H\.?264|H\.?265|REMUX|PROPER|REPACK)/i;
+        const noiseMatch = noExt.match(noisePattern);
+        if (noiseMatch) {
+            const beforeNoise = noExt.slice(0, noiseMatch.index);
+            candidates.push(normalizeCandidate(beforeNoise));
+        }
+
+        // Cut at year position (everything before the year)
+        const yearInRaw = noExt.match(/[\s._\-\[(]((?:19|20)\d{2})[\s._\-\])]|$/);
+        if (yearInRaw) {
+            const beforeYear = noExt.slice(0, yearInRaw.index);
+            candidates.push(normalizeCandidate(beforeYear));
+        }
+
+        // Cut at first opening bracket/paren
+        const bracketMatch = noExt.match(/[\[(]/);
+        if (bracketMatch) {
+            const beforeBracket = noExt.slice(0, bracketMatch.index);
+            candidates.push(normalizeCandidate(beforeBracket));
+        }
+
+        // Split on channel-style separators (+, |, @) and take first part
+        const pipeParts = noExt.split(/[+|@~]/);
+        if (pipeParts.length > 1) {
+            candidates.push(normalizeCandidate(pipeParts[0]));
+        }
+    }
+
+    // --- Strategy 3: title with year appended (IMDb suggestion handles "Inception 2010") ---
+    if (year) {
+        candidates.push(`${t} ${year}`);
+        if (words.length > 3) candidates.push(`${words.slice(0, 3).join(' ')} ${year}`);
+    }
+
+    // Deduplicate, filter too-short or empty
+    const seen = new Set();
+    return candidates
+        .map(c => (c || '').trim())
+        .filter(c => {
+            if (c.length < 2) return false;
+            if (seen.has(c.toLowerCase())) return false;
+            seen.add(c.toLowerCase());
+            return true;
+        });
+}
+
+/**
+ * Search movie info via IMDb Rust backend.
+ * Multi-attempt: tries progressively shorter title variants on failure.
+ * Includes request deduplication to prevent duplicate API calls.
+ * @param {string} filename
+ * @param {'auto'|'movie'|'tv'} hint - Unused, kept for call-site compatibility
+ */
+async function searchMovieInfo(filename, hint = 'auto') {
     const { title, year } = extractMovieTitle(filename);
     if (!title || title.length < 2) return null;
 
     const dedupeKey = `movie_${title.toLowerCase()}_${year || ''}`;
 
-    // Check if there's already an in-flight request for this movie
     if (pendingMovieRequests.has(dedupeKey)) {
         return pendingMovieRequests.get(dedupeKey);
     }
 
-    // Create the promise and store it for deduplication
     const fetchPromise = (async () => {
-        // Try TMDB first
-        let result = await searchTMDB(title, year);
-        if (result) return result;
+        const variants = buildTitleVariants(title, year, filename);
 
-        // Fallback to OMDB
-        result = await searchOMDB(title);
-        return result;
+        for (const t of variants) {
+            const result = await searchIMDb(t);
+            if (result) return result;
+        }
+
+        return null;
     })();
 
     pendingMovieRequests.set(dedupeKey, fetchPromise);
@@ -2642,7 +3107,6 @@ async function searchMovieInfo(filename) {
     try {
         return await fetchPromise;
     } finally {
-        // Clean up after request completes
         pendingMovieRequests.delete(dedupeKey);
     }
 }
@@ -2932,7 +3396,7 @@ async function renderSearchGrid(files, sectionTitle = 'Trending') {
 
         // Click handler
         card.onclick = () => {
-            openPlayerScreen(file.message_id, file.file_name);
+            showDetailModal(file.message_id, file.file_name);
         };
 
         // Batch rendering to prevent freeze
@@ -3001,7 +3465,7 @@ function updateMovieCard(file, movieData, index, container, type = 'grid') {
 
     // Make entire card clickable
     card.onclick = () => {
-        openPlayerScreen(file.message_id, file.file_name);
+        showDetailModal(file.message_id, file.file_name);
     };
 
     card.dataset.omdb = JSON.stringify(movieData || {});
@@ -3015,8 +3479,8 @@ function updateMovieCard(file, movieData, index, container, type = 'grid') {
  * Render series card (collapsed view)
  */
 async function renderSeriesCard(show) {
-    // Fetch series info from API (use show name with "tv series" for better results)
-    const movieData = await searchMovieInfo(show.name + ' tv series');
+    // Fetch series info via IMDb Rust backend
+    const movieData = await searchMovieInfo(show.name, 'tv');
     const posterUrl = movieData?.Poster && movieData.Poster !== 'N/A'
         ? movieData.Poster
         : null;
@@ -3176,7 +3640,7 @@ function renderMovieCardHTML(file, movieData) {
              data-message-id="${file.message_id}" 
              data-file-name="${escapeHtml(file.file_name)}"
              data-thumb-url="${thumbUrl}"
-             onclick="openPlayerScreen(${file.message_id}, '${escapeHtml(file.file_name).replace(/'/g, "\\'")}')">
+             onclick="showDetailModal(${file.message_id}, '${escapeHtml(file.file_name).replace(/'/g, "\\'")}')">
             ${posterUrl ?
             `<img class="movie-card__poster" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; var t=this.parentElement.dataset.thumbUrl; if(t&&this.src!==t){this.src=t;}else{this.parentElement.classList.add('poster-error');}">` :
             `<div class="movie-card__placeholder">
@@ -3253,17 +3717,7 @@ function setupEventListeners() {
         if (card && !card.classList.contains('movie-card--skeleton')) {
             const messageId = parseInt(card.dataset.messageId);
             const fileName = card.dataset.fileName;
-            openPlayerScreen(messageId, fileName);
-        }
-    });
-
-    // Continue Watching row click handling
-    elements.continueWatchingRow?.addEventListener('click', (e) => {
-        const card = e.target.closest('.continue-card');
-        if (card) {
-            const messageId = parseInt(card.dataset.messageId);
-            const fileName = card.dataset.fileName;
-            openPlayerScreen(messageId, fileName);
+            showDetailModal(messageId, fileName);
         }
     });
 
@@ -3277,10 +3731,24 @@ function setupEventListeners() {
         }
     });
 
-    // Hero Play button
+    // Hero Play button → open detail modal
     elements.heroPlayBtn?.addEventListener('click', () => {
         if (featuredMovieData?.file) {
-            openPlayerScreen(featuredMovieData.file.message_id, featuredMovieData.file.file_name);
+            showDetailModal(featuredMovieData.file.message_id, featuredMovieData.file.file_name);
+        }
+    });
+
+    // Detail modal close
+    document.getElementById('detail-modal-close')?.addEventListener('click', closeDetailModal);
+    document.getElementById('detail-modal-backdrop')?.addEventListener('click', closeDetailModal);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDetailModal(); });
+
+    // Detail modal play button → launch VLC
+    document.getElementById('detail-play-btn')?.addEventListener('click', () => {
+        if (detailModalFile) {
+            const { messageId, fileName, sourceIdOverride } = detailModalFile;
+            closeDetailModal();
+            openPlayerScreen(messageId, fileName, sourceIdOverride);
         }
     });
 
@@ -3298,7 +3766,6 @@ function setupEventListeners() {
             if (elements.sourcesView) elements.sourcesView.style.display = 'none';
             if (elements.settingsView) elements.settingsView.style.display = 'none';
             if (elements.heroBanner) elements.heroBanner.style.display = 'none';
-            if (elements.continueWatchingSection) elements.continueWatchingSection.style.display = 'none';
             if (elements.allMoviesSection) elements.allMoviesSection.style.display = 'none';
             const latestSection = document.getElementById('latest-releases-section');
             if (latestSection) latestSection.style.display = 'none';
@@ -3315,7 +3782,6 @@ function setupEventListeners() {
                 elements.heroBanner.style.display = 'block';
                 elements.allMoviesSection.style.display = 'block';
                 if (latestSection) latestSection.style.display = 'block';
-                renderContinueWatching();
             }
         });
     });

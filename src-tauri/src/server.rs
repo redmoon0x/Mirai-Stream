@@ -1,3 +1,4 @@
+use crate::imdb;
 use crate::telegram::TelegramClient;
 use async_stream::stream;
 use axum::{
@@ -33,6 +34,7 @@ pub async fn start_server(client: TelegramClient) {
         .route("/health", get(health_check))
         .route("/stream/:id", get(stream_video))
         .route("/thumb/:id", get(get_thumbnail))
+        .route("/movie/:query", get(get_movie_details))
         .layer(cors)
         // Enable gzip compression for non-streaming responses
         .layer(tower_http::compression::CompressionLayer::new())
@@ -220,6 +222,21 @@ async fn stream_video(
     }
 
     Ok(response.body(body).unwrap())
+}
+
+/// Get movie/series details from IMDb by title query
+async fn get_movie_details(Path(query): Path<String>) -> impl IntoResponse {
+    match imdb::get_movie_poster(&query).await {
+        Ok(Some(details)) => (StatusCode::OK, Json(serde_json::to_value(details).unwrap())),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "No results found" })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
 }
 
 /// Get thumbnail for a video

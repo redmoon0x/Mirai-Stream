@@ -6,9 +6,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TeleDrive</title>
   <!-- Preconnect to external APIs for faster first requests -->
-  <link rel="preconnect" href="https://api.themoviedb.org">
-  <link rel="preconnect" href="https://image.tmdb.org">
-  <link rel="preconnect" href="https://www.omdbapi.com">
   <link rel="preconnect" href="https://m.media-amazon.com">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -92,6 +89,38 @@
       </div>
     </section>
 
+    <!-- App Loading Skeleton (shown while media loads after auth) -->
+    <div id="app-loading-skeleton" class="app-skeleton" style="display: none;" aria-hidden="true">
+      <div class="app-skeleton__sidebar">
+        <div class="app-skeleton__logo shimmer"></div>
+        <div class="app-skeleton__nav-item shimmer"></div>
+        <div class="app-skeleton__nav-item shimmer"></div>
+        <div class="app-skeleton__nav-item shimmer"></div>
+      </div>
+      <div class="app-skeleton__content">
+        <div class="app-skeleton__hero shimmer"></div>
+        <div class="app-skeleton__section-label shimmer"></div>
+        <div class="app-skeleton__row">
+          <div class="app-skeleton__card shimmer"></div>
+          <div class="app-skeleton__card shimmer"></div>
+          <div class="app-skeleton__card shimmer"></div>
+          <div class="app-skeleton__card shimmer"></div>
+          <div class="app-skeleton__card shimmer"></div>
+        </div>
+        <div class="app-skeleton__section-label shimmer"></div>
+        <div class="app-skeleton__grid">
+          <div class="app-skeleton__card shimmer"></div>
+          <div class="app-skeleton__card shimmer"></div>
+          <div class="app-skeleton__card shimmer"></div>
+          <div class="app-skeleton__card shimmer"></div>
+          <div class="app-skeleton__card shimmer"></div>
+          <div class="app-skeleton__card shimmer"></div>
+          <div class="app-skeleton__card shimmer"></div>
+          <div class="app-skeleton__card shimmer"></div>
+        </div>
+      </div>
+    </div>
+
     <!-- Main Screen - Netflix/Hotstar Style -->
     <section id="main-screen" class="screen" style="display: none;">
 
@@ -135,12 +164,23 @@
         </div>
       </nav>
 
+      <!-- Indexing Progress Bar (shown while background-loading sources) -->
+      <div id="indexing-bar" class="indexing-bar" style="display:none;" aria-live="polite">
+        <div class="indexing-bar__inner">
+          <div class="indexing-bar__spinner"></div>
+          <span id="indexing-bar-text" class="indexing-bar__text">Indexing sources...</span>
+          <span id="indexing-bar-count" class="indexing-bar__count"></span>
+        </div>
+        <div id="indexing-bar-fill" class="indexing-bar__fill"></div>
+      </div>
+
       <!-- Main Content Area -->
       <div class="main-content">
 
         <!-- Hero Banner -->
         <div id="hero-banner" class="hero-banner">
           <div class="hero-backdrop" id="hero-backdrop"></div>
+          <video id="hero-video" class="hero-video" autoplay muted playsinline loop></video>
           <div class="hero-gradient"></div>
           <div class="hero-content">
             <h1 class="hero-title" id="hero-title">Welcome to Mirai Stream</h1>
@@ -170,13 +210,6 @@
           </div>
         </div>
 
-        <!-- Continue Watching Section -->
-        <div id="continue-watching-section" class="content-section" style="display: none;">
-          <h2 class="section-title">Continue Watching</h2>
-          <div id="continue-watching-row" class="content-row">
-            <!-- Continue watching cards will be rendered here -->
-          </div>
-        </div>
 
         <!-- Latest Releases Section -->
         <div id="latest-releases-section" class="content-section">
@@ -403,8 +436,48 @@
     </div>
 
 
+    <!-- Movie Detail Modal -->
+    <div id="detail-modal" class="detail-modal" style="display:none;">
+      <div class="detail-modal__backdrop" id="detail-modal-backdrop"></div>
+      <div class="detail-modal__panel">
+        <button class="detail-modal__close" id="detail-modal-close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="20" height="20">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+        <div class="detail-modal__hero">
+          <video id="detail-trailer" class="detail-modal__video" autoplay muted playsinline loop></video>
+          <div class="detail-modal__hero-img" id="detail-hero-img"></div>
+          <div class="detail-modal__hero-gradient"></div>
+          <div class="detail-modal__hero-overlay">
+            <h2 class="detail-modal__title" id="detail-title"></h2>
+            <div class="detail-modal__meta" id="detail-meta"></div>
+          </div>
+        </div>
+        <div class="detail-modal__body">
+          <div class="detail-modal__actions">
+            <button class="btn btn-primary btn-lg" id="detail-play-btn">
+              <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><path d="M8 5v14l11-7z"/></svg>
+              Watch Now
+            </button>
+          </div>
+          <p class="detail-modal__plot" id="detail-plot"></p>
+          <div class="detail-modal__info-row" id="detail-directors-row" style="display:none;">
+            <span class="detail-modal__info-label">Director</span>
+            <span class="detail-modal__info-value" id="detail-directors"></span>
+          </div>
+          <div class="detail-modal__cast-section" id="detail-cast-section" style="display:none;">
+            <h4 class="detail-modal__cast-title">Cast</h4>
+            <div class="detail-modal__cast-row" id="detail-cast-row"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
   </div>
 
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@latest/dist/hls.min.js"></script>
   <script src="main.js"></script>
 </body>
 
