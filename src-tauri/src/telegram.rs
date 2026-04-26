@@ -9,9 +9,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn}; // Changed from `log` to `tracing`
 
-// Hardcoded credentials as per user preference
-const API_ID: i32 = REDACTED_API_ID;
-const API_HASH: &str = "REDACTED_API_HASH";
+// API credentials will be loaded from .env
 const SESSION_FILE_NAME: &str = "teledrive.session";
 
 #[derive(Clone)]
@@ -126,10 +124,31 @@ impl TelegramClient {
         let session_path = Self::get_session_path();
         info!("Session path: {:?}", session_path);
 
+        // Load environment variables from .env (for local development)
+        dotenv::dotenv().ok();
+        
+        // Use compile-time environment variables for release builds, 
+        // fallback to runtime environment variables for local developers
+        let api_id: i32 = if let Some(id) = option_env!("RELEASE_API_ID") {
+            id.parse().map_err(|_| "RELEASE_API_ID must be a valid integer")?
+        } else {
+            std::env::var("API_ID")
+                .map_err(|_| "API_ID environment variable not found. Please get one from my.telegram.org and set it in your .env file.")?
+                .parse()
+                .map_err(|_| "API_ID must be a valid integer")?
+        };
+        
+        let api_hash = if let Some(hash) = option_env!("RELEASE_API_HASH") {
+            hash.to_string()
+        } else {
+            std::env::var("API_HASH")
+                .map_err(|_| "API_HASH environment variable not found. Please get one from my.telegram.org and set it in your .env file.")?
+        };
+
         let client = Client::connect(Config {
             session: Session::load_file_or_create(&session_path).map_err(|e| e.to_string())?,
-            api_id: API_ID,
-            api_hash: API_HASH.to_string(),
+            api_id,
+            api_hash,
             params: InitParams::default(),
         })
         .await

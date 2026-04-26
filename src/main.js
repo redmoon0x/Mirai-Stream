@@ -348,246 +348,6 @@ const STREAM_BASE_URL = 'http://127.0.0.1:8765';
 const { invoke } = window.__TAURI__.core;
 
 // ===========================================
-// EMBEDDED PLAYER API (libmpv via Rust)
-// ===========================================
-
-/**
- * EmbeddedPlayer - JavaScript wrapper for Rust libmpv player
- * Provides full codec support (HEVC, MKV, multi-audio, etc.)
- */
-const EmbeddedPlayer = {
-    isActive: false,
-    pollTimer: null,
-    stateUpdateCallback: null,
-
-    /**
-     * Initialize the embedded player
-     */
-    async init() {
-        try {
-            await invoke('player_init');
-            console.log('[EmbeddedPlayer] Initialized');
-            return true;
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Init failed:', e);
-            return false;
-        }
-    },
-
-    /**
-     * Play a URL in the embedded player
-     */
-    async play(url) {
-        try {
-            this.isActive = true;
-            await invoke('player_play', { url });
-            console.log('[EmbeddedPlayer] Playing:', url);
-            this.startStatePolling();
-            return true;
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Play failed:', e);
-            this.isActive = false;
-            return false;
-        }
-    },
-
-    /**
-     * Toggle play/pause
-     */
-    async togglePause() {
-        try {
-            const isPaused = await invoke('player_toggle_pause');
-            return isPaused;
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Toggle pause failed:', e);
-            return null;
-        }
-    },
-
-    /**
-     * Seek to absolute position (seconds)
-     */
-    async seek(position) {
-        try {
-            await invoke('player_seek', { position });
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Seek failed:', e);
-        }
-    },
-
-    /**
-     * Seek relative (forward/backward by seconds)
-     */
-    async seekRelative(offset) {
-        try {
-            await invoke('player_seek_relative', { offset });
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Seek relative failed:', e);
-        }
-    },
-
-    /**
-     * Set volume (0-100)
-     */
-    async setVolume(volume) {
-        try {
-            await invoke('player_set_volume', { volume });
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Set volume failed:', e);
-        }
-    },
-
-    /**
-     * Toggle mute
-     */
-    async toggleMute() {
-        try {
-            const isMuted = await invoke('player_toggle_mute');
-            return isMuted;
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Toggle mute failed:', e);
-            return null;
-        }
-    },
-
-    /**
-     * Set playback speed
-     */
-    async setSpeed(speed) {
-        try {
-            await invoke('player_set_speed', { speed });
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Set speed failed:', e);
-        }
-    },
-
-    /**
-     * Get available audio tracks
-     * Returns: Array of { id, title, lang, codec, selected }
-     */
-    async getAudioTracks() {
-        try {
-            return await invoke('player_get_audio_tracks');
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Get audio tracks failed:', e);
-            return [];
-        }
-    },
-
-    /**
-     * Set audio track by ID
-     */
-    async setAudioTrack(trackId) {
-        try {
-            await invoke('player_set_audio_track', { trackId });
-            console.log('[EmbeddedPlayer] Set audio track:', trackId);
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Set audio track failed:', e);
-        }
-    },
-
-    /**
-     * Get available subtitle tracks
-     */
-    async getSubtitleTracks() {
-        try {
-            return await invoke('player_get_subtitle_tracks');
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Get subtitle tracks failed:', e);
-            return [];
-        }
-    },
-
-    /**
-     * Set subtitle track (null to disable)
-     */
-    async setSubtitleTrack(trackId) {
-        try {
-            await invoke('player_set_subtitle_track', { trackId });
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Set subtitle track failed:', e);
-        }
-    },
-
-    /**
-     * Get current player state
-     */
-    async getState() {
-        try {
-            return await invoke('player_get_state');
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Get state failed:', e);
-            return null;
-        }
-    },
-
-    /**
-     * Stop playback
-     */
-    async stop() {
-        try {
-            this.stopStatePolling();
-            this.isActive = false;
-            await invoke('player_stop');
-            console.log('[EmbeddedPlayer] Stopped');
-        } catch (e) {
-            console.error('[EmbeddedPlayer] Stop failed:', e);
-        }
-    },
-
-    /**
-     * Start polling for player state updates
-     */
-    startStatePolling() {
-        if (this.pollTimer) return;
-        this.pollTimer = setInterval(async () => {
-            if (!this.isActive) {
-                this.stopStatePolling();
-                return;
-            }
-            const state = await this.getState();
-            if (state && this.stateUpdateCallback) {
-                this.stateUpdateCallback(state);
-            }
-        }, 500);
-    },
-
-    /**
-     * Stop state polling
-     */
-    stopStatePolling() {
-        if (this.pollTimer) {
-            clearInterval(this.pollTimer);
-            this.pollTimer = null;
-        }
-    },
-
-    /**
-     * Set callback for state updates
-     */
-    onStateUpdate(callback) {
-        this.stateUpdateCallback = callback;
-    },
-
-    /**
-     * Check if file format is likely unsupported by browser
-     */
-    isLikelyUnsupportedByBrowser(filename) {
-        if (!filename) return false;
-        const lowerName = filename.toLowerCase();
-        const unsupportedPatterns = [
-            'h.265', 'h265', 'hevc', 'x265',
-            'h.266', 'h266', 'vvc',
-            '.mkv',
-            'av1',
-            '10bit', '10-bit',
-            'dts', 'truehd', 'atmos'
-        ];
-        return unsupportedPatterns.some(pattern => lowerName.includes(pattern));
-    }
-};
-
-// ===========================================
 // OPTIMIZATION UTILITIES
 // ===========================================
 
@@ -3259,22 +3019,16 @@ async function renderMovieGrid() {
         // Render series cards first
         const seriesCards = [];
         for (const show of series.values()) {
+            // We can also optimize series card rendering by not blocking entirely, 
+            // but there are usually fewer series than movies
             seriesCards.push(await renderSeriesCard(show));
         }
 
-        // Render movie cards using existing function
+        // Render movie cards immediately without waiting for API
         const movieCardsHTML = [];
-        const movieInfoMap = await batchFetchMovieInfo(movies, 5);
-
         for (let i = 0; i < movies.length; i++) {
             const file = movies[i];
-            const movieData = movieInfoMap.get(file.file_name) || null;
-            movieCardsHTML.push(renderMovieCardHTML(file, movieData));
-
-            // Yield to UI thread every 20 cards to keep UI responsive
-            if (i % 20 === 0 && i > 0) {
-                await new Promise(resolve => requestAnimationFrame(resolve));
-            }
+            movieCardsHTML.push(renderMovieCardHTML(file, null));
         }
 
         // Combine series + movies
@@ -3282,6 +3036,32 @@ async function renderMovieGrid() {
 
         // Attach series card click listeners
         attachSeriesCardListeners(series);
+
+        // Fetch movie info in background to avoid blocking the UI
+        setTimeout(async () => {
+            for (let i = 0; i < movies.length; i += 10) {
+                const batch = movies.slice(i, i + 10);
+                const infoMap = await batchFetchMovieInfo(batch, 5);
+                
+                for (const file of batch) {
+                    const data = infoMap.get(file.file_name);
+                    if (data) {
+                        const card = elements.movieGrid.querySelector(`.movie-card[data-message-id="${file.message_id}"]`);
+                        if (card) {
+                            // Create a temporary container to generate the updated inner HTML
+                            const tempDiv = document.createElement('div');
+                            tempDiv.innerHTML = renderMovieCardHTML(file, data);
+                            const updatedCard = tempDiv.firstElementChild;
+                            if (updatedCard) {
+                                card.innerHTML = updatedCard.innerHTML;
+                                card.dataset.omdb = JSON.stringify(data);
+                            }
+                        }
+                    }
+                }
+                await new Promise(r => setTimeout(r, 50));
+            }
+        }, 100);
     }
 }
 
