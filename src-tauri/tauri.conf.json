@@ -19,7 +19,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: http://127.0.0.1:* https://image.tmdb.org https://m.media-amazon.com; media-src 'self' http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* https://api.themoviedb.org https://www.omdbapi.com"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: http://127.0.0.1:* https://image.tmdb.org https://m.media-amazon.com https://i.ytimg.com; media-src 'self' blob: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* blob: data:"
     }
   },
   "bundle": {
@@ -33,10 +33,5 @@
       "icons/icon.ico"
     ],
     "resources": []
-  },
-  "plugins": {
-    "shell": {
-      "open": true
-    }
   }
 }

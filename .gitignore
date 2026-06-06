@@ -39,6 +39,17 @@ src-tauri/build_output.txt
 *.tmp
 Thumbs.db
 
+# Environment / secrets
+.env
+
+# Session files
+src-tauri/.teledrive/
+
+# Temporary files
+nul
+imdb_page.html
+test_imdb.rs
+
 # Temporary icon generation files
 icon-square.png
 create-icon.cjs

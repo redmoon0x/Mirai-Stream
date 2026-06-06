@@ -475,6 +475,193 @@
       </div>
     </div>
 
+    <!-- In-App Video Player Screen -->
+    <section id="player-screen" class="player-screen" style="display:none;">
+      <!-- Video Element -->
+      <video id="video-player" class="player-video" preload="metadata" playsinline></video>
+
+      <!-- Center Play Button (visible when paused) -->
+      <div class="player-center-play" id="player-center-play">
+        <svg viewBox="0 0 24 24" fill="currentColor" width="64" height="64"><path d="M8 5v14l11-7z"/></svg>
+      </div>
+
+      <!-- Loading Spinner -->
+      <div class="player-loading" id="player-loading">
+        <div class="player-loading__spinner"></div>
+        <span class="player-loading__text">Loading...</span>
+      </div>
+
+      <!-- Error Overlay -->
+      <div class="player-error" id="player-error" style="display:none;">
+        <div class="player-error__content">
+          <div class="player-error__icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="48" height="48">
+              <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+            </svg>
+          </div>
+          <h3 class="player-error__title">Playback Error</h3>
+          <p class="player-error__message" id="player-error-message"></p>
+          <div class="player-error__actions">
+            <button class="btn btn-primary" id="player-retry-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+              Retry
+            </button>
+            <button class="btn btn-secondary" id="player-error-external-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M15 3h6v6"/><path d="M10 14L21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+              Open in VLC
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Top Gradient + Controls Bar -->
+      <div class="player-controls-overlay" id="player-controls">
+        <!-- Top Bar -->
+        <div class="player-top-bar">
+          <button class="player-btn player-btn--back" id="player-back-btn" title="Back">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="24" height="24">
+              <polyline points="15 18 9 12 15 6"/>
+            </svg>
+          </button>
+          <div class="player-title" id="player-title">Movie Title</div>
+          <div class="player-top-actions">
+            <!-- Audio Track Selector -->
+            <div class="player-menu-container" id="audio-track-selector" style="display:none;">
+              <button class="player-btn" id="audio-track-btn" title="Audio Track">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
+                  <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
+                </svg>
+              </button>
+              <div class="player-menu" id="audio-track-menu">
+                <div class="player-menu__header">Audio</div>
+                <div class="player-menu__list" id="audio-track-list">
+                  <!-- Audio tracks rendered dynamically -->
+                </div>
+              </div>
+            </div>
+            <!-- Subtitle Selector -->
+            <div class="player-menu-container" id="subtitle-selector">
+              <button class="player-btn" id="subtitle-btn" title="Subtitles">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
+                  <path d="M21 4H3a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h18a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><path d="M7 12h4"/><path d="M13 12h4"/><path d="M7 16h10"/>
+                </svg>
+              </button>
+              <div class="player-menu" id="subtitle-menu">
+                <div class="player-menu__header">Subtitles</div>
+                <div class="player-menu__list" id="subtitle-track-list">
+                  <!-- Subtitle tracks rendered dynamically -->
+                </div>
+              </div>
+            </div>
+            <!-- Playback Speed -->
+            <div class="player-menu-container" id="speed-selector">
+              <button class="player-btn" id="speed-btn" title="Playback Speed">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
+                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+                </svg>
+              </button>
+              <div class="player-menu" id="speed-menu">
+                <div class="player-menu__header">Speed</div>
+                <div class="player-menu__list" id="speed-track-list">
+                  <button class="player-menu__item" data-speed="0.25">0.25x</button>
+                  <button class="player-menu__item" data-speed="0.5">0.5x</button>
+                  <button class="player-menu__item" data-speed="0.75">0.75x</button>
+                  <button class="player-menu__item active" data-speed="1">Normal</button>
+                  <button class="player-menu__item" data-speed="1.25">1.25x</button>
+                  <button class="player-menu__item" data-speed="1.5">1.5x</button>
+                  <button class="player-menu__item" data-speed="1.75">1.75x</button>
+                  <button class="player-menu__item" data-speed="2">2x</button>
+                </div>
+              </div>
+            </div>
+            <!-- External Player -->
+            <button class="player-btn" id="player-external-btn" title="Open in VLC">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
+                <path d="M15 3h6v6"/><path d="M10 14L21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Bottom Bar -->
+        <div class="player-bottom-bar">
+          <!-- Progress Bar -->
+          <div class="player-progress-container" id="player-progress-container">
+            <div class="player-progress-bar" id="player-progress-bar">
+              <div class="player-progress-buffered" id="player-progress-buffered"></div>
+              <div class="player-progress-played" id="player-progress-played">
+                <div class="player-progress-thumb" id="player-progress-thumb"></div>
+              </div>
+              <div class="player-progress-tooltip" id="player-progress-tooltip">0:00</div>
+            </div>
+          </div>
+
+          <!-- Controls Row -->
+          <div class="player-controls-row">
+            <div class="player-controls-left">
+              <button class="player-btn" id="player-play-btn" title="Play/Pause">
+                <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor" width="24" height="24"><path d="M8 5v14l11-7z"/></svg>
+                <svg class="icon-pause" viewBox="0 0 24 24" fill="currentColor" width="24" height="24" style="display:none"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+              </button>
+              <button class="player-btn" id="player-skip-back" title="Rewind 10s">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
+                  <path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>
+                </svg>
+                <span class="player-btn__label">-10s</span>
+              </button>
+              <button class="player-btn" id="player-skip-forward" title="Forward 10s">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
+                  <path d="M23 4v6h-6"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                </svg>
+                <span class="player-btn__label">+10s</span>
+              </button>
+              <!-- Volume -->
+              <div class="player-volume-container">
+                <button class="player-btn" id="player-volume-btn" title="Mute/Unmute">
+                  <svg class="icon-volume-high" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                  </svg>
+                  <svg class="icon-volume-low" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22" style="display:none">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                  </svg>
+                  <svg class="icon-volume-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22" style="display:none">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>
+                  </svg>
+                </button>
+                <div class="player-volume-slider-container">
+                  <input type="range" class="player-volume-slider" id="player-volume-slider" min="0" max="1" step="0.01" value="1">
+                </div>
+              </div>
+              <!-- Time Display -->
+              <div class="player-time-display">
+                <span id="player-current-time">0:00</span>
+                <span class="player-time-separator">/</span>
+                <span id="player-duration">0:00</span>
+              </div>
+            </div>
+
+            <div class="player-controls-right">
+              <!-- PiP -->
+              <button class="player-btn" id="player-pip-btn" title="Picture-in-Picture">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
+                  <rect x="2" y="3" width="20" height="14" rx="2"/><rect x="11" y="9" width="9" height="6" rx="1"/>
+                </svg>
+              </button>
+              <!-- Fullscreen -->
+              <button class="player-btn" id="player-fullscreen-btn" title="Fullscreen">
+                <svg class="icon-enter-fs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
+                  <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
+                </svg>
+                <svg class="icon-exit-fs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22" style="display:none">
+                  <polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/hls.js@latest/dist/hls.min.js"></script>

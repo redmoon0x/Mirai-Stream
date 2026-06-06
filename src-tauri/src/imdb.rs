@@ -1,6 +1,5 @@
-use reqwest;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::{sync::OnceLock, time::Duration};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CastMember {
@@ -54,25 +53,14 @@ struct ImdbResponse {
 }
 
 pub async fn get_movie_poster(query: &str) -> Result<Option<MovieDetails>, reqwest::Error> {
-    let query_formatted = query.trim().replace(' ', "%20");
+    let mut url = reqwest::Url::parse("https://v3.sg.media-imdb.com/suggestion/x/")
+        .expect("IMDb suggestion base URL should be valid");
+    let path_segment = format!("{}.json", query.trim());
+    url.path_segments_mut()
+        .expect("IMDb suggestion base URL should support path segments")
+        .push(&path_segment);
 
-    let url = format!(
-        "https://v3.sg.media-imdb.com/suggestion/x/{}.json",
-        query_formatted
-    );
-
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(reqwest::header::ACCEPT, "application/json".parse().unwrap());
-    headers.insert(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9".parse().unwrap());
-    headers.insert(reqwest::header::ORIGIN, "https://www.imdb.com".parse().unwrap());
-    headers.insert(reqwest::header::REFERER, "https://www.imdb.com/".parse().unwrap());
-
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-        .default_headers(headers)
-        .build()?;
-
-    let response = client.get(&url).send().await?;
+    let response = imdb_client().get(url).send().await?.error_for_status()?;
     let imdb_data: ImdbResponse = response.json().await?;
 
     let best_match = imdb_data.d.into_iter().find(|item| {
@@ -83,7 +71,7 @@ pub async fn get_movie_poster(query: &str) -> Result<Option<MovieDetails>, reqwe
     });
 
     if let Some(m) = best_match {
-        let mut details = MovieDetails {
+        let details = MovieDetails {
             title: m.l,
             imdb_id: m.id.clone(),
             poster_url: m.i.map(|img| img.image_url),
@@ -102,4 +90,35 @@ pub async fn get_movie_poster(query: &str) -> Result<Option<MovieDetails>, reqwe
     } else {
         Ok(None)
     }
+}
+
+fn imdb_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+    headers.insert(
+        reqwest::header::ORIGIN,
+        reqwest::header::HeaderValue::from_static("https://www.imdb.com"),
+    );
+    headers.insert(
+        reqwest::header::REFERER,
+        reqwest::header::HeaderValue::from_static("https://www.imdb.com/"),
+    );
+
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        .default_headers(headers)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("IMDb reqwest client should build")
+    })
 }

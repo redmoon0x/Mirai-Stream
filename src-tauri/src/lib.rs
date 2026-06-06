@@ -8,6 +8,7 @@
 #[macro_use]
 extern crate objc;
 
+use rand::RngCore;
 use tauri::State;
 
 mod imdb;
@@ -17,6 +18,17 @@ mod telegram;
 use telegram::{
     AuthState, MediaFile, MediaSource, SourcesConfig, TelegramClient, WatchProgressData,
 };
+
+#[derive(Clone)]
+struct BackendAuth {
+    token: String,
+}
+
+fn generate_backend_token() -> String {
+    let mut bytes = [0_u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
 
 // ============================================================================
 // Tauri Commands - Bridge Frontend to Rust Client
@@ -109,6 +121,16 @@ async fn check_backend_health() -> Result<bool, String> {
     }
 }
 
+#[tauri::command]
+async fn get_backend_token(auth: State<'_, BackendAuth>) -> Result<String, String> {
+    Ok(auth.token.clone())
+}
+
+#[tauri::command]
+async fn logout(client: State<'_, TelegramClient>) -> Result<(), String> {
+    client.logout().await
+}
+
 /// Get watch progress from Telegram Saved Messages
 #[tauri::command]
 async fn get_watch_progress(
@@ -129,25 +151,37 @@ async fn save_watch_progress(
 /// Open URL in external player
 #[tauri::command]
 async fn open_in_player(player: String, url: String) -> Result<(), String> {
-    use std::process::Command;
+    validate_stream_url(&url)?;
+
     let result = match player.as_str() {
-        "vlc" => {
-            #[cfg(target_os = "windows")]
-            {
-                Command::new("cmd")
-                    .args(["/C", "start", "vlc", &url])
-                    .spawn()
-            }
-            #[cfg(target_os = "macos")]
-            {
-                Command::new("open").args(["-a", "VLC", &url]).spawn()
-            }
-            #[cfg(target_os = "linux")]
-            {
-                Command::new("vlc").arg(&url).spawn()
-            }
-        }
-        "mpv" => Command::new("mpv").arg(&url).spawn(),
+        "vlc" => launch_player(
+            &[
+                #[cfg(target_os = "macos")]
+                "open",
+                #[cfg(target_os = "windows")]
+                "vlc",
+                #[cfg(target_os = "windows")]
+                r"C:\Program Files\VideoLAN\VLC\vlc.exe",
+                #[cfg(target_os = "windows")]
+                r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe",
+                #[cfg(target_os = "linux")]
+                "vlc",
+            ],
+            "vlc",
+            &url,
+        ),
+        "mpv" => launch_player(
+            &[
+                #[cfg(target_os = "windows")]
+                "mpv",
+                #[cfg(target_os = "linux")]
+                "mpv",
+                #[cfg(target_os = "macos")]
+                "mpv",
+            ],
+            "mpv",
+            &url,
+        ),
         _ => return Err("Unknown player".to_string()),
     };
 
@@ -155,6 +189,62 @@ async fn open_in_player(player: String, url: String) -> Result<(), String> {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("Failed to open player: {}", e)),
     }
+}
+
+fn validate_stream_url(url: &str) -> Result<(), String> {
+    const PREFIX: &str = "http://127.0.0.1:8765/stream/";
+
+    if !url.starts_with(PREFIX) || url.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err("Only local Mirai Stream URLs can be opened".to_string());
+    }
+
+    let id = url[PREFIX.len()..]
+        .split(['?', '#'])
+        .next()
+        .ok_or("Invalid stream URL")?;
+
+    id.parse::<i32>()
+        .map(|_| ())
+        .map_err(|_| "Invalid stream URL".to_string())
+}
+
+fn launch_player(
+    candidates: &[&str],
+    player: &str,
+    url: &str,
+) -> std::io::Result<std::process::Child> {
+    use std::process::Command;
+
+    let mut last_error = None;
+
+    for candidate in candidates {
+        let mut command = Command::new(candidate);
+
+        #[cfg(target_os = "macos")]
+        if player == "vlc" && *candidate == "open" {
+            command.args(["-a", "VLC", url]);
+        } else {
+            command.arg(url);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = player;
+            command.arg(url);
+        }
+
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) => last_error = Some(e),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No player candidates configured",
+        )
+    }))
 }
 
 /// Get sources configuration
@@ -218,13 +308,17 @@ pub fn run() {
     let telegram_client = TelegramClient::new();
     let client_for_server = telegram_client.clone();
     let client_for_init = telegram_client.clone();
+    let backend_auth = BackendAuth {
+        token: generate_backend_token(),
+    };
+    let server_token = backend_auth.token.clone();
 
     println!("Starting Mirai Stream (Rust Backend)...");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_shell::init())
         .manage(telegram_client) // Register state
+        .manage(backend_auth)
         .setup(move |_app| {
             // Clone for async tasks
             let client_init = client_for_init.clone();
@@ -241,7 +335,7 @@ pub fn run() {
                 }
 
                 // 2. Start Axum Server after client is ready
-                server::start_server(client_server).await;
+                server::start_server(client_server, server_token).await;
             });
 
             Ok(())
@@ -256,6 +350,8 @@ pub fn run() {
             list_media,
             search_media,
             check_backend_health,
+            get_backend_token,
+            logout,
             open_in_player,
             get_watch_progress,
             save_watch_progress,

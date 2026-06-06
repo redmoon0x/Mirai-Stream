@@ -42,7 +42,7 @@ pub struct AuthState {
 pub struct MediaFile {
     pub message_id: i32,
     pub file_name: String,
-    pub size: i64,
+    pub file_size: i64,
     pub mime_type: String,
     pub duration: Option<i32>,
     pub has_thumb: bool, // Indicates if Telegram thumbnail is available
@@ -126,18 +126,19 @@ impl TelegramClient {
 
         // Load environment variables from .env (for local development)
         dotenv::dotenv().ok();
-        
-        // Use compile-time environment variables for release builds, 
+
+        // Use compile-time environment variables for release builds,
         // fallback to runtime environment variables for local developers
         let api_id: i32 = if let Some(id) = option_env!("RELEASE_API_ID") {
-            id.parse().map_err(|_| "RELEASE_API_ID must be a valid integer")?
+            id.parse()
+                .map_err(|_| "RELEASE_API_ID must be a valid integer")?
         } else {
             std::env::var("API_ID")
                 .map_err(|_| "API_ID environment variable not found. Please get one from my.telegram.org and set it in your .env file.")?
                 .parse()
                 .map_err(|_| "API_ID must be a valid integer")?
         };
-        
+
         let api_hash = if let Some(hash) = option_env!("RELEASE_API_HASH") {
             hash.to_string()
         } else {
@@ -362,13 +363,6 @@ impl TelegramClient {
         Ok(me)
     }
 
-    /// Clear user cache (call on logout or auth changes)
-    pub async fn clear_user_cache(&self) {
-        let mut cache_guard = self.cached_me.write().await;
-        *cache_guard = None;
-        info!("Cleared user cache");
-    }
-
     // List "Saved Messages" media (OPTIMIZED: uses cached user)
     pub async fn list_media(&self, limit: usize, offset_id: i32) -> Result<Vec<MediaFile>, String> {
         let client_guard = self.client.read().await;
@@ -398,7 +392,7 @@ impl TelegramClient {
                             files.push(MediaFile {
                                 message_id: msg.id(),
                                 file_name: doc.name().to_string(),
-                                size: doc.size() as i64,
+                                file_size: doc.size() as i64,
                                 mime_type: doc
                                     .mime_type()
                                     .unwrap_or("application/octet-stream")
@@ -449,7 +443,7 @@ impl TelegramClient {
                             files.push(MediaFile {
                                 message_id: msg.id(),
                                 file_name: doc.name().to_string(),
-                                size: doc.size() as i64,
+                                file_size: doc.size() as i64,
                                 mime_type: mime.to_string(),
                                 duration: None,
                                 has_thumb,
@@ -672,11 +666,11 @@ impl TelegramClient {
         Ok(chunk_data)
     }
 
-    pub async fn get_file_size(
+    pub async fn get_file_info(
         &self,
         message_id: i32,
         source_id: Option<String>,
-    ) -> Result<i64, String> {
+    ) -> Result<(i64, String), String> {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
 
@@ -693,7 +687,12 @@ impl TelegramClient {
             .as_ref()
             .ok_or("Message deleted")?;
         match msg.media() {
-            Some(grammers_client::types::Media::Document(d)) => Ok(d.size() as i64),
+            Some(grammers_client::types::Media::Document(d)) => Ok((
+                d.size() as i64,
+                d.mime_type()
+                    .unwrap_or("application/octet-stream")
+                    .to_string(),
+            )),
             _ => Err("Not a document".to_string()),
         }
     }
@@ -981,7 +980,7 @@ impl TelegramClient {
                             files.push(MediaFile {
                                 message_id: msg.id(),
                                 file_name: doc.name().to_string(),
-                                size: doc.size() as i64,
+                                file_size: doc.size() as i64,
                                 mime_type: doc
                                     .mime_type()
                                     .unwrap_or("application/octet-stream")
@@ -1158,5 +1157,35 @@ impl TelegramClient {
 
         info!("Discovered {} sources with video content", results.len());
         Ok(results)
+    }
+
+    pub async fn logout(&self) -> Result<(), String> {
+        let client = {
+            let guard = self.client.read().await;
+            guard.as_ref().cloned()
+        };
+
+        if let Some(client) = client {
+            if client.is_authorized().await.map_err(|e| e.to_string())? {
+                client.sign_out().await.map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some(path) = self.session_path.read().await.clone() {
+            if path.exists() {
+                std::fs::remove_file(&path)
+                    .map_err(|e| format!("Failed to remove session file: {}", e))?;
+            }
+        }
+
+        *self.client.write().await = None;
+        *self.phone_number.write().await = None;
+        *self.login_token.write().await = None;
+        *self.password_token.write().await = None;
+        *self.cached_me.write().await = None;
+        self.chat_cache.write().await.clear();
+        self.message_cache.write().await.clear();
+
+        self.init().await
     }
 }

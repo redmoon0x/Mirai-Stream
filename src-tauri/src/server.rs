@@ -11,22 +11,38 @@ use axum::{
 };
 
 use std::net::SocketAddr;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::info;
 
 // Shared state
 #[derive(Clone)]
 pub struct AppState {
     pub telegram_client: TelegramClient,
+    pub auth_token: String,
 }
 
-pub async fn start_server(client: TelegramClient) {
+pub async fn start_server(client: TelegramClient, auth_token: String) {
     let state = AppState {
         telegram_client: client,
+        auth_token,
     };
 
-    // Allow CORS for localhost
-    let cors = tower_http::cors::CorsLayer::new()
-        .allow_origin(tower_http::cors::Any)
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            origin
+                .to_str()
+                .map(|origin| {
+                    matches!(
+                        origin,
+                        "tauri://localhost"
+                            | "http://tauri.localhost"
+                            | "https://tauri.localhost"
+                            | "http://localhost"
+                            | "http://127.0.0.1"
+                    )
+                })
+                .unwrap_or(false)
+        }))
         .allow_methods(tower_http::cors::Any)
         .allow_headers(tower_http::cors::Any);
 
@@ -52,31 +68,57 @@ async fn health_check() -> impl IntoResponse {
 }
 
 // Helper to parse Range header
-fn parse_range(range_header: Option<&str>, file_size: i64) -> (i64, i64) {
-    if let Some(range_str) = range_header {
-        if let Some(stripped) = range_str.strip_prefix("bytes=") {
-            let parts: Vec<&str> = stripped.split('-').collect();
-            let start = parts
-                .get(0)
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0);
-            let end = parts
-                .get(1)
-                .and_then(|s| {
-                    if s.is_empty() {
-                        None
-                    } else {
-                        s.parse::<i64>().ok()
-                    }
-                })
-                .unwrap_or(file_size - 1);
-            // Clamp
-            let start = start.max(0);
-            let end = end.min(file_size - 1);
-            return (start, end);
-        }
+fn parse_range(range_header: Option<&str>, file_size: i64) -> Result<(i64, i64), StatusCode> {
+    if file_size <= 0 {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
     }
-    (0, file_size - 1)
+
+    let Some(range_str) = range_header else {
+        return Ok((0, file_size - 1));
+    };
+
+    let Some(stripped) = range_str.strip_prefix("bytes=") else {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+    };
+
+    if stripped.contains(',') {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+
+    let Some((start_raw, end_raw)) = stripped.split_once('-') else {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+    };
+
+    let (start, end) = if start_raw.is_empty() {
+        let suffix_len = end_raw
+            .parse::<i64>()
+            .map_err(|_| StatusCode::RANGE_NOT_SATISFIABLE)?;
+
+        if suffix_len <= 0 {
+            return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+        }
+
+        ((file_size - suffix_len).max(0), file_size - 1)
+    } else {
+        let start = start_raw
+            .parse::<i64>()
+            .map_err(|_| StatusCode::RANGE_NOT_SATISFIABLE)?;
+        let end = if end_raw.is_empty() {
+            file_size - 1
+        } else {
+            end_raw
+                .parse::<i64>()
+                .map_err(|_| StatusCode::RANGE_NOT_SATISFIABLE)?
+        };
+
+        (start, end.min(file_size - 1))
+    };
+
+    if start < 0 || start >= file_size || end < start {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+
+    Ok((start, end))
 }
 
 /// Query parameters for streaming
@@ -90,6 +132,37 @@ pub struct StreamQuery {
     /// Source ID (chat ID or "me")
     #[serde(default)]
     source: Option<String>,
+
+    /// Per-launch backend token
+    #[serde(default)]
+    token: Option<String>,
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct TokenQuery {
+    #[serde(default)]
+    token: Option<String>,
+}
+
+fn require_token(provided: Option<&str>, expected: &str) -> Result<(), StatusCode> {
+    match provided {
+        Some(token) if token == expected => Ok(()),
+        _ => Err(StatusCode::UNAUTHORIZED),
+    }
+}
+
+fn content_type_for_mime<'a>(mime_type: &'a str) -> &'a str {
+    match mime_type {
+        "video/mp4" => "video/mp4",
+        "video/webm" => "video/webm",
+        "video/x-matroska" | "video/x-mkv" => "video/x-matroska",
+        "audio/mpeg" => "audio/mpeg",
+        "audio/mp4" => "audio/mp4",
+        "audio/ogg" => "audio/ogg",
+        "audio/webm" => "audio/webm",
+        _ if mime_type.starts_with("video/") || mime_type.starts_with("audio/") => mime_type,
+        _ => "application/octet-stream",
+    }
 }
 
 /// TRUE STREAMING: Continuously stream video from Telegram to client
@@ -105,16 +178,18 @@ async fn stream_video(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    // 1. Get file size first
-    let file_size = state
+    require_token(query.token.as_deref(), &state.auth_token)?;
+
+    // 1. Get file info first
+    let (file_size, mime_type) = state
         .telegram_client
-        .get_file_size(id, query.source.clone())
+        .get_file_info(id, query.source.clone())
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
 
     // 2. Parse Range header
     let range_header = headers.get(header::RANGE).and_then(|h| h.to_str().ok());
-    let (start, end) = parse_range(range_header, file_size);
+    let (start, end) = parse_range(range_header, file_size)?;
     let content_length = end - start + 1;
 
     info!(
@@ -212,7 +287,7 @@ async fn stream_video(
 
     let mut response = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::CONTENT_TYPE, content_type_for_mime(&mime_type))
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, content_length);
 
@@ -225,7 +300,18 @@ async fn stream_video(
 }
 
 /// Get movie/series details from IMDb by title query
-async fn get_movie_details(Path(query): Path<String>) -> impl IntoResponse {
+async fn get_movie_details(
+    Path(query): Path<String>,
+    Query(token_query): Query<TokenQuery>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    if require_token(token_query.token.as_deref(), &state.auth_token).is_err() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Unauthorized" })),
+        );
+    }
+
     match imdb::get_movie_poster(&query).await {
         Ok(Some(details)) => (StatusCode::OK, Json(serde_json::to_value(details).unwrap())),
         Ok(None) => (
@@ -245,6 +331,8 @@ async fn get_thumbnail(
     Query(query): Query<StreamQuery>,
     State(state): State<AppState>,
 ) -> Result<Response, StatusCode> {
+    require_token(query.token.as_deref(), &state.auth_token)?;
+
     let thumb_data = state
         .telegram_client
         .get_thumbnail(id, query.source)
@@ -262,4 +350,45 @@ async fn get_thumbnail(
         .header(header::CACHE_CONTROL, "public, max-age=86400") // Cache for 24 hours
         .body(body)
         .unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_range_defaults_to_full_file() {
+        assert_eq!(parse_range(None, 100).unwrap(), (0, 99));
+    }
+
+    #[test]
+    fn parse_range_handles_open_ended_range() {
+        assert_eq!(parse_range(Some("bytes=10-"), 100).unwrap(), (10, 99));
+    }
+
+    #[test]
+    fn parse_range_handles_suffix_range() {
+        assert_eq!(parse_range(Some("bytes=-25"), 100).unwrap(), (75, 99));
+    }
+
+    #[test]
+    fn parse_range_clamps_end_to_file_size() {
+        assert_eq!(parse_range(Some("bytes=80-200"), 100).unwrap(), (80, 99));
+    }
+
+    #[test]
+    fn parse_range_rejects_invalid_ranges() {
+        assert_eq!(
+            parse_range(Some("bytes=100-120"), 100).unwrap_err(),
+            StatusCode::RANGE_NOT_SATISFIABLE
+        );
+        assert_eq!(
+            parse_range(Some("bytes=50-10"), 100).unwrap_err(),
+            StatusCode::RANGE_NOT_SATISFIABLE
+        );
+        assert_eq!(
+            parse_range(Some("bytes=1-2,3-4"), 100).unwrap_err(),
+            StatusCode::RANGE_NOT_SATISFIABLE
+        );
+    }
 }

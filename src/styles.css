@@ -3362,62 +3362,389 @@ input::placeholder {
 }
 
 /* ===========================================
-   VIDEO PLAYER SCREEN
+   IN-APP VIDEO PLAYER (Netflix Style)
    =========================================== */
 
-#player-screen {
-  display: none;
+.player-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: #000;
+  display: flex;
   flex-direction: column;
-  height: 100vh;
+  align-items: center;
+  justify-content: center;
+  cursor: default;
+  user-select: none;
+}
+
+.player-video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
   background: #000;
 }
 
-.player-header {
+/* Center play button */
+.player-center-play {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 12;
+  background: rgba(0, 0, 0, 0.5);
+  border: 2px solid rgba(255, 255, 255, 0.5);
+  border-radius: 50%;
+  width: 80px;
+  height: 80px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: var(--space-md) var(--space-lg);
-  background: linear-gradient(180deg, rgba(0, 0, 0, 0.9) 0%, transparent 100%);
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: 20;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.3s, transform 0.3s, background 0.2s;
 }
 
-.player-header__title {
-  font-size: 16px;
-  font-weight: 500;
+.player-center-play.visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.player-center-play:hover {
+  background: rgba(255, 255, 255, 0.2);
+  transform: translate(-50%, -50%) scale(1.05);
+}
+
+.player-center-play svg {
   color: #fff;
-  max-width: 50%;
+  filter: drop-shadow(0 2px 8px rgba(0,0,0,0.5));
+}
+
+/* ---- Controls Overlay ---- */
+.player-controls-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+.player-controls-overlay.visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Top bar */
+.player-top-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 24px;
+  background: linear-gradient(180deg, rgba(0,0,0,0.85) 0%, transparent 100%);
+  pointer-events: auto;
+}
+
+.player-title {
+  flex: 1;
+  font-size: 16px;
+  font-weight: 600;
+  color: #fff;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.player-header__actions {
+.player-top-actions {
   display: flex;
   align-items: center;
-  gap: var(--space-sm);
+  gap: 4px;
 }
 
-.player-main {
-  flex: 1;
+/* Bottom bar */
+.player-bottom-bar {
+  padding: 0 24px 16px;
+  background: linear-gradient(0deg, rgba(0,0,0,0.85) 0%, transparent 100%);
+  pointer-events: auto;
+}
+
+/* ---- Shared Player Button ---- */
+.player-btn {
+  background: none;
+  border: none;
+  color: #fff;
+  cursor: pointer;
+  padding: 8px;
+  border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
+  transition: background 0.15s, transform 0.15s;
   position: relative;
-  background: #000;
 }
 
-#video-player {
+.player-btn:hover {
+  background: rgba(255,255,255,0.12);
+}
+
+.player-btn:active {
+  transform: scale(0.92);
+}
+
+.player-btn--back {
+  margin-right: 4px;
+}
+
+.player-btn__label {
+  font-size: 10px;
+  color: rgba(255,255,255,0.7);
+  position: absolute;
+  bottom: -2px;
+  font-weight: 600;
+  letter-spacing: -0.3px;
+}
+
+/* ---- Progress Bar ---- */
+.player-progress-container {
   width: 100%;
-  height: 100%;
-  max-height: 100vh;
-  background: #000;
+  padding: 8px 0;
+  cursor: pointer;
 }
 
-/* Loading overlay */
+.player-progress-bar {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  background: rgba(255,255,255,0.2);
+  border-radius: 4px;
+  transition: height 0.15s;
+}
+
+.player-progress-container:hover .player-progress-bar {
+  height: 8px;
+}
+
+.player-progress-buffered {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  background: rgba(255,255,255,0.3);
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+.player-progress-played {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  background: #e50914;
+  border-radius: 4px;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.player-progress-thumb {
+  width: 14px;
+  height: 14px;
+  background: #e50914;
+  border-radius: 50%;
+  box-shadow: 0 0 4px rgba(0,0,0,0.4);
+  opacity: 0;
+  transition: opacity 0.15s;
+  flex-shrink: 0;
+  transform: translateX(50%);
+}
+
+.player-progress-container:hover .player-progress-thumb {
+  opacity: 1;
+}
+
+.player-progress-tooltip {
+  position: absolute;
+  top: -36px;
+  transform: translateX(-50%);
+  background: rgba(0,0,0,0.85);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s;
+  white-space: nowrap;
+}
+
+.player-progress-container:hover .player-progress-tooltip {
+  opacity: 1;
+}
+
+/* ---- Controls Row ---- */
+.player-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 4px;
+}
+
+.player-controls-left,
+.player-controls-right {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* ---- Volume ---- */
+.player-volume-container {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  position: relative;
+}
+
+.player-volume-slider-container {
+  width: 0;
+  overflow: hidden;
+  transition: width 0.2s ease;
+}
+
+.player-volume-container:hover .player-volume-slider-container {
+  width: 80px;
+}
+
+.player-volume-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 80px;
+  height: 4px;
+  background: rgba(255,255,255,0.25);
+  border-radius: 2px;
+  outline: none;
+  cursor: pointer;
+}
+
+.player-volume-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  background: #fff;
+  border-radius: 50%;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+}
+
+.player-volume-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  background: #fff;
+  border-radius: 50%;
+  cursor: pointer;
+  border: none;
+}
+
+/* ---- Time Display ---- */
+.player-time-display {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  color: rgba(255,255,255,0.9);
+  font-variant-numeric: tabular-nums;
+  margin-left: 4px;
+}
+
+.player-time-separator {
+  color: rgba(255,255,255,0.4);
+}
+
+/* ---- Player Menu (Audio / Subtitles / Speed) ---- */
+.player-menu-container {
+  position: relative;
+}
+
+.player-menu {
+  position: absolute;
+  right: 0;
+  bottom: 100%;
+  margin-bottom: 8px;
+  background: rgba(20, 20, 20, 0.95);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 8px;
+  min-width: 180px;
+  max-height: 320px;
+  overflow-y: auto;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(4px);
+  transition: opacity 0.2s, transform 0.2s;
+  z-index: 100;
+}
+
+.player-menu.open {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.player-menu__header {
+  padding: 10px 14px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: rgba(255,255,255,0.5);
+  border-bottom: 1px solid rgba(255,255,255,0.08);
+}
+
+.player-menu__list {
+  padding: 4px 0;
+}
+
+.player-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 14px;
+  background: none;
+  border: none;
+  color: rgba(255,255,255,0.8);
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s, color 0.15s;
+}
+
+.player-menu__item:hover {
+  background: rgba(255,255,255,0.08);
+  color: #fff;
+}
+
+.player-menu__item.active {
+  color: #e50914;
+  font-weight: 600;
+}
+
+.player-menu__item.active::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  background: #e50914;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+/* ---- Loading Overlay ---- */
 .player-loading {
   position: absolute;
   inset: 0;
@@ -3430,7 +3757,7 @@ input::placeholder {
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--transition-fast);
-  z-index: 10;
+  z-index: 25;
 }
 
 .player-loading.is-visible {
@@ -3442,7 +3769,7 @@ input::placeholder {
   width: 48px;
   height: 48px;
   border: 3px solid rgba(255, 255, 255, 0.2);
-  border-top-color: #fff;
+  border-top-color: #e50914;
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
 }
@@ -3452,7 +3779,7 @@ input::placeholder {
   font-size: 14px;
 }
 
-/* Error overlay for unsupported formats */
+/* ---- Error Overlay ---- */
 .player-error {
   position: absolute;
   inset: 0;
@@ -3460,7 +3787,7 @@ input::placeholder {
   align-items: center;
   justify-content: center;
   background: rgba(0, 0, 0, 0.95);
-  z-index: 15;
+  z-index: 30;
 }
 
 .player-error__content {
@@ -3472,6 +3799,8 @@ input::placeholder {
 .player-error__icon {
   color: var(--warning);
   margin-bottom: var(--space-lg);
+  display: flex;
+  justify-content: center;
 }
 
 .player-error__title {
@@ -3500,33 +3829,91 @@ input::placeholder {
   min-width: 140px;
 }
 
-/* Audio track selector */
-.audio-track-selector {
-  display: flex;
-  align-items: center;
-  gap: var(--space-sm);
-  padding: var(--space-xs) var(--space-sm);
-  background: rgba(255, 255, 255, 0.1);
-  border-radius: var(--radius-sm);
-}
-
-.audio-track-selector label {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.audio-track-dropdown {
-  background: transparent;
-  border: none;
+/* ---- Subtitle Display ---- */
+.player-video::cue {
+  background: rgba(0, 0, 0, 0.75);
   color: #fff;
-  font-size: 12px;
-  cursor: pointer;
+  font-size: 16px;
+  font-family: var(--font-sans);
+  line-height: 1.4;
+  padding: 2px 8px;
+  border-radius: 4px;
 }
 
-.audio-track-dropdown option {
-  background: var(--bg-secondary);
-  color: var(--text-primary);
-}/* ============================================
+/* Subtitle overlay for SRT-rendered subtitles */
+.player-subtitle-overlay {
+  position: absolute;
+  bottom: 60px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 15;
+  pointer-events: none;
+  max-width: 80%;
+  text-align: center;
+}
+
+.player-subtitle-text {
+  background: rgba(0, 0, 0, 0.75);
+  color: #fff;
+  font-size: 18px;
+  line-height: 1.5;
+  padding: 6px 16px;
+  border-radius: 4px;
+  display: inline-block;
+  text-shadow: 0 1px 3px rgba(0,0,0,0.5);
+  font-family: var(--font-sans);
+}
+
+/* ---- Skip indicators ---- */
+.player-skip-indicator {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: rgba(0,0,0,0.6);
+  color: #fff;
+  font-size: 18px;
+  font-weight: 600;
+  padding: 12px 24px;
+  border-radius: 8px;
+  z-index: 13;
+  opacity: 0;
+  transition: opacity 0.2s;
+  pointer-events: none;
+}
+
+.player-skip-indicator.visible {
+  opacity: 1;
+}
+
+/* Fullscreen player adjustments */
+.player-screen:fullscreen,
+.player-screen:-webkit-full-screen {
+  background: #000;
+}
+
+.player-screen:fullscreen .player-video,
+.player-screen:-webkit-full-screen .player-video {
+  width: 100%;
+  height: 100%;
+}
+
+.player-screen:fullscreen .player-controls-overlay,
+.player-screen:-webkit-full-screen .player-controls-overlay {
+  inset: 0;
+}
+
+.player-screen:fullscreen .player-top-bar,
+.player-screen:-webkit-full-screen .player-top-bar {
+  padding: 24px 48px;
+}
+
+.player-screen:fullscreen .player-bottom-bar,
+.player-screen:-webkit-full-screen .player-bottom-bar {
+  padding: 0 48px 24px;
+}
+
+/* ============================================
    SERIES GROUPING STYLES
    Add to src/styles.css
    ========================================= */
