@@ -46,14 +46,18 @@ pub async fn start_server(client: TelegramClient, auth_token: String) {
         .allow_methods(tower_http::cors::Any)
         .allow_headers(tower_http::cors::Any);
 
-    let app = Router::new()
+    // Routes that benefit from gzip compression (non-streaming)
+    let compressed_routes = Router::new()
         .route("/health", get(health_check))
-        .route("/stream/:id", get(stream_video))
         .route("/thumb/:id", get(get_thumbnail))
         .route("/movie/:query", get(get_movie_details))
+        .layer(tower_http::compression::CompressionLayer::new());
+
+    let app = Router::new()
+        .route("/stream/:id", get(stream_video))
+        .route("/download/:id", get(download_video))
+        .merge(compressed_routes)
         .layer(cors)
-        // Enable gzip compression for non-streaming responses
-        .layer(tower_http::compression::CompressionLayer::new())
         .with_state(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 8765));
@@ -136,12 +140,25 @@ pub struct StreamQuery {
     /// Per-launch backend token
     #[serde(default)]
     token: Option<String>,
+
+    /// Filename hint for download (Content-Disposition header)
+    #[serde(default)]
+    filename: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default)]
 pub struct TokenQuery {
     #[serde(default)]
     token: Option<String>,
+}
+
+/// Sanitize a filename for use in Content-Disposition header
+fn safe_filename(value: &str) -> String {
+    value
+        .replace('"', "")
+        .replace('\n', "")
+        .replace('\r', "")
+        .replace('\\', "")
 }
 
 fn require_token(provided: Option<&str>, expected: &str) -> Result<(), StatusCode> {
@@ -297,6 +314,95 @@ async fn stream_video(
     }
 
     Ok(response.body(body).unwrap())
+}
+
+/// Download a video file by streaming the full Telegram file to the browser.
+/// Uses the same prefetch-buffered approach as stream_video for max throughput.
+/// Sets Content-Disposition so the browser saves it instead of playing inline.
+async fn download_video(
+    Path(id): Path<i32>,
+    Query(query): Query<StreamQuery>,
+    State(state): State<AppState>,
+) -> Result<Response, StatusCode> {
+    require_token(query.token.as_deref(), &state.auth_token)?;
+
+    let (file_size, _mime_type) = state
+        .telegram_client
+        .get_file_info(id, query.source.clone())
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+
+    let telegram_client = state.telegram_client.clone();
+    const CHUNK_SIZE: i64 = 524288;
+    const PREFETCH_BUFFER: usize = 8;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(PREFETCH_BUFFER);
+
+    let prefetch_client = telegram_client.clone();
+    let prefetch_source = query.source.clone();
+
+    tokio::spawn(async move {
+        let mut offset: i64 = 0;
+        let mut failures: u32 = 0;
+        const MAX_FAILURES: u32 = 5;
+
+        while offset < file_size {
+            let remaining = file_size - offset;
+            let limit = remaining.min(CHUNK_SIZE) as i32;
+
+            match prefetch_client
+                .stream_file_chunk(id, prefetch_source.clone(), offset, limit)
+                .await
+            {
+                Ok(data) => {
+                    let len = data.len() as i64;
+                    if len == 0 { break; }
+                    failures = 0;
+                    offset += len;
+                    if tx.send(Ok(data)).await.is_err() { break; }
+                }
+                Err(e) => {
+                    failures += 1;
+                    if failures >= MAX_FAILURES {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                    tokio::time::sleep(tokio::time::Duration::from_millis(
+                        50 * failures as u64,
+                    )).await;
+                }
+            }
+        }
+    });
+
+    let byte_stream = stream! {
+        while let Some(result) = rx.recv().await {
+            match result {
+                Ok(data) => { yield Ok::<_, std::io::Error>(data); }
+                Err(e) => {
+                    yield Err(std::io::Error::new(std::io::ErrorKind::Other, e));
+                    break;
+                }
+            }
+        }
+        info!("Download complete for id={}", id);
+    };
+
+    let body = Body::from_stream(byte_stream);
+
+    let fallback_name = format!("video_{}.mp4", id);
+    let filename = query.filename.as_deref().unwrap_or(&fallback_name);
+    let safe = safe_filename(filename);
+
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{}\"", safe),
+        )
+        .header(header::CONTENT_LENGTH, file_size)
+        .body(body)
+        .unwrap())
 }
 
 /// Get movie/series details from IMDb by title query

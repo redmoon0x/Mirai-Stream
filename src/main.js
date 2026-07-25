@@ -89,6 +89,15 @@ function getCacheItem(key) {
  */
 function setCacheItem(key, data) {
     const now = Date.now();
+
+    // Cap in-memory cache to prevent unbounded growth
+    if (movieCache.size >= CACHE_LS_MAX) {
+        const oldest = [...movieCache.entries()]
+            .sort((a, b) => a[1].timestamp - b[1].timestamp)
+            .slice(0, Math.max(1, Math.floor(movieCache.size * 0.2)));
+        oldest.forEach(([k]) => movieCache.delete(k));
+    }
+
     movieCache.set(key, { data, timestamp: now });
 
     // Only persist non-null results (null = API miss, no point storing long-term)
@@ -225,6 +234,22 @@ function buildStreamUrl(messageId, sourceId = null) {
     return buildBackendUrl(`/stream/${messageId}`, { quality, source: sourceId });
 }
 
+function buildDownloadUrl(messageId, sourceId = null, fileName = null) {
+    const params = { source: sourceId };
+    if (fileName) params.filename = fileName;
+    return buildBackendUrl(`/download/${messageId}`, params);
+}
+
+function downloadFile(messageId, fileName, sourceId = null) {
+    const url = buildDownloadUrl(messageId, sourceId, fileName);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName || `video_${messageId}.mp4`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+}
+
 let hasMoreFiles = true;
 let currentSort = 'date-desc';
 let currentMessageId = null;
@@ -292,6 +317,7 @@ const elements = {
     playerError: document.getElementById('player-error'),
     playerErrorMessage: document.getElementById('player-error-message'),
     playerExternalBtn: document.getElementById('player-external-btn'),
+    playerDownloadBtn: document.getElementById('player-download-btn'),
     playerErrorExternalBtn: document.getElementById('player-error-external-btn'),
     playerRetryBtn: document.getElementById('player-retry-btn'),
     audioTrackSelector: document.getElementById('audio-track-selector'),
@@ -335,13 +361,11 @@ const elements = {
     searchSectionTitle: document.getElementById('search-section-title'),
     searchResults: document.getElementById('search-results'),
     searchEmpty: document.getElementById('search-empty'),
-    allMoviesSection: document.getElementById('all-movies-section'),
 
     // Sources Page
     sourcesView: document.getElementById('sources-view'),
     mySourcesGrid: document.getElementById('my-sources-grid'),
     sourcesEmpty: document.getElementById('sources-empty'),
-    discoverSourcesBtn: document.getElementById('discover-sources-btn'),
     discoverSourcesBtn: document.getElementById('discover-sources-btn'),
     discoverSourcesGrid: document.getElementById('discover-sources-grid'),
     discoverSourcesLoading: document.getElementById('discover-sources-loading'),
@@ -656,6 +680,15 @@ function startProgressTracking() {
 
     // Save on pause
     video.addEventListener('pause', onVideoPause);
+
+    // Periodic auto-save every 30 seconds to prevent data loss on crash
+    progressSaveTimer = setInterval(() => {
+        if (currentMessageId && video.currentTime > 0 && video.duration > 0) {
+            updateVideoProgress(currentMessageId, video.currentTime, video.duration, currentFileName);
+            saveWatchProgress();
+        }
+    }, 30000);
+    registerInterval(progressSaveTimer);
 }
 
 /**
@@ -665,6 +698,16 @@ function stopProgressTracking() {
     const video = elements.videoPlayer;
     video.removeEventListener('timeupdate', onTimeUpdate);
     video.removeEventListener('pause', onVideoPause);
+
+    if (progressSaveTimer) {
+        clearTrackedInterval(progressSaveTimer);
+        progressSaveTimer = null;
+    }
+
+    // Final save on stop
+    if (currentMessageId && video.currentTime > 0) {
+        saveWatchProgress();
+    }
 }
 
 function onTimeUpdate() {
@@ -4202,10 +4245,21 @@ function updateMovieCard(file, movieData, index, container, type = 'grid') {
                 </svg>
             </div>
         </div>
+        <button class="movie-card__download-btn" title="Download" data-download="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+        </button>
     `;
 
-    // Make entire card clickable
-    card.onclick = () => {
+    // Make card clickable — download button stops propagation
+    card.onclick = (e) => {
+        if (e.target.closest('[data-download]')) {
+            downloadFile(file.message_id, file.file_name, file.sourceId);
+            return;
+        }
         showDetailModal(file.message_id, file.file_name);
     };
 
@@ -4487,6 +4541,7 @@ function setupEventListeners() {
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDetailModal(); });
 
     // Detail modal play button → launch VLC
+    // Detail modal play button -> launch in-app player
     document.getElementById('detail-play-btn')?.addEventListener('click', () => {
         if (detailModalFile) {
             const { messageId, fileName, sourceIdOverride } = detailModalFile;
@@ -4495,8 +4550,21 @@ function setupEventListeners() {
         }
     });
 
+    // Detail modal download button
+    document.getElementById('detail-download-btn')?.addEventListener('click', () => {
+        if (detailModalFile) {
+            const { messageId, fileName, sourceIdOverride } = detailModalFile;
+            downloadFile(messageId, fileName, sourceIdOverride);
+        }
+    });
+
     elements.playerBackBtn?.addEventListener('click', closePlayerScreen);
     elements.playerExternalBtn?.addEventListener('click', () => openCurrentInExternalPlayer('User requested external playback.'));
+    elements.playerDownloadBtn?.addEventListener('click', () => {
+        if (currentPlayerFile) {
+            downloadFile(currentPlayerFile.messageId, currentPlayerFile.fileName, currentPlayerFile.sourceId);
+        }
+    });
     elements.playerErrorExternalBtn?.addEventListener('click', () => openCurrentInExternalPlayer('In-app fallback selected.'));
     elements.playerRetryBtn?.addEventListener('click', () => {
         if (currentPlayerFile) playInApp(currentPlayerFile);
@@ -4533,7 +4601,7 @@ function setupEventListeners() {
                 renderSourcesPage();
             } else if (view === 'home') {
                 elements.heroBanner.style.display = 'block';
-                elements.allMoviesSection.style.display = 'block';
+                document.getElementById('all-movies-section').style.display = 'block';
                 if (latestSection) latestSection.style.display = 'block';
             }
         });

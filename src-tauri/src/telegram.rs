@@ -3,7 +3,7 @@ use grammers_client::types::{Chat, LoginToken, Message, PasswordToken, User};
 use grammers_client::{Client, Config, InitParams, SignInError};
 use grammers_session::Session;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -27,8 +27,8 @@ pub struct TelegramClient {
     chat_cache: Arc<RwLock<HashMap<i64, Chat>>>,
 
     // OPTIMIZATION: Cache for message lookups during streaming (source:msg_id -> Message)
-    // This dramatically reduces API calls during video playback
-    message_cache: Arc<RwLock<HashMap<String, Message>>>,
+    // Uses VecDeque for LRU ordering, HashMap for O(1) lookup
+    message_cache: Arc<RwLock<(VecDeque<String>, HashMap<String, Message>)>>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -96,7 +96,7 @@ impl TelegramClient {
             session_path: Arc::new(RwLock::new(None)),
             cached_me: Arc::new(RwLock::new(None)),
             chat_cache: Arc::new(RwLock::new(HashMap::new())),
-            message_cache: Arc::new(RwLock::new(HashMap::new())),
+            message_cache: Arc::new(RwLock::new((VecDeque::new(), HashMap::new()))),
         }
     }
 
@@ -123,9 +123,6 @@ impl TelegramClient {
         info!("Initializing Telegram Client...");
         let session_path = Self::get_session_path();
         info!("Session path: {:?}", session_path);
-
-        // Load environment variables from .env (for local development)
-        dotenv::dotenv().ok();
 
         // Use compile-time environment variables for release builds,
         // fallback to runtime environment variables for local developers
@@ -459,6 +456,66 @@ impl TelegramClient {
         Ok(files)
     }
 
+    /// Fetch a message by ID via the shared LRU cache, avoiding redundant
+    /// Telegram API calls when the same message is looked up more than once
+    /// (e.g. get_file_info followed by the first stream_file_chunk call).
+    async fn get_message_cached(&self, source: &str, chat: &Chat, message_id: i32) -> Result<Message, String> {
+        use std::time::Duration;
+
+        let cache_key = format!("{}:{}", source, message_id);
+
+        if let Some(cached) = self.message_cache.read().await.1.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+
+        const MAX_RETRIES: u32 = 3;
+        let fetched_msg = {
+            let client_guard = self.client.read().await;
+            let client = client_guard.as_ref().ok_or("Client not initialized")?;
+
+            let mut retry_count = 0;
+            loop {
+                match client.get_messages_by_id(chat, &[message_id]).await {
+                    Ok(msgs) => {
+                        let message = msgs
+                            .first()
+                            .ok_or("Message not found")?
+                            .as_ref()
+                            .ok_or("Message was deleted")?;
+                        break message.clone();
+                    }
+                    Err(e) => {
+                        retry_count += 1;
+                        if retry_count >= MAX_RETRIES {
+                            return Err(format!(
+                                "Failed to get message after {} retries: {}",
+                                MAX_RETRIES, e
+                            ));
+                        }
+                        warn!(
+                            "Retry {}/{} getting message {}: {}",
+                            retry_count, MAX_RETRIES, message_id, e
+                        );
+                        tokio::time::sleep(Duration::from_millis(200 * retry_count as u64)).await;
+                    }
+                }
+            }
+        };
+
+        // Store in cache for future lookups (LRU with max 10 entries)
+        const MAX_CACHE: usize = 10;
+        let (order, map) = &mut *self.message_cache.write().await;
+        if map.len() >= MAX_CACHE {
+            if let Some(old_key) = order.pop_front() {
+                map.remove(&old_key);
+            }
+        }
+        order.push_back(cache_key.clone());
+        map.insert(cache_key, fetched_msg.clone());
+
+        Ok(fetched_msg)
+    }
+
     // Core Streaming Function - Zero-Storage MTProto streaming (OPTIMIZED: uses cached user)
     // With timeout, retry logic, and robust error handling for smooth streaming
     pub async fn stream_file_chunk(
@@ -475,79 +532,13 @@ impl TelegramClient {
         const MAX_RETRIES: u32 = 3; // Maximum retry attempts
         const CHUNK_SIZE: i32 = 524288; // 512KB chunks - maximum allowed by grammers library
 
-        let client_guard = self.client.read().await;
-        let _client = client_guard.as_ref().ok_or("Client not initialized")?;
-
         // Get chat to fetch from (default to "me")
         let source = source_id.unwrap_or_else(|| "me".to_string());
-
-        // Drop the lock before calling get_chat_by_source_id to avoid lock contention
-        drop(client_guard);
         let chat = self.get_chat_by_source_id(&source).await?;
+        let msg = self.get_message_cached(&source, &chat, message_id).await?;
 
-        // Re-acquire the lock after getting chat
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or("Client not initialized")?;
-
-        // Create cache key for this message
-        let cache_key = format!("{}:{}", source, message_id);
-
-        // Try to get message from cache first
-        let msg = {
-            let cache = self.message_cache.read().await;
-            cache.get(&cache_key).cloned()
-        };
-
-        let msg = match msg {
-            Some(cached_msg) => cached_msg,
-            None => {
-                // Not in cache, fetch from Telegram with retry
-                let mut retry_count = 0;
-                let fetched_msg = loop {
-                    match client.get_messages_by_id(&chat, &[message_id]).await {
-                        Ok(msgs) => {
-                            let message = msgs
-                                .first()
-                                .ok_or("Message not found")?
-                                .as_ref()
-                                .ok_or("Message was deleted")?;
-                            break message.clone();
-                        }
-                        Err(e) => {
-                            retry_count += 1;
-                            if retry_count >= MAX_RETRIES {
-                                return Err(format!(
-                                    "Failed to get message after {} retries: {}",
-                                    MAX_RETRIES, e
-                                ));
-                            }
-                            warn!(
-                                "Retry {}/{} getting message {}: {}",
-                                retry_count, MAX_RETRIES, message_id, e
-                            );
-                            tokio::time::sleep(Duration::from_millis(200 * retry_count as u64))
-                                .await;
-                        }
-                    }
-                };
-
-                // Store in cache for future chunk requests
-                {
-                    let mut cache = self.message_cache.write().await;
-                    // Limit cache size to prevent memory bloat (keep last 10 messages)
-                    if cache.len() >= 10 {
-                        // Remove oldest entry (simple approach - just clear if too big)
-                        let first_key = cache.keys().next().cloned();
-                        if let Some(key) = first_key {
-                            cache.remove(&key);
-                        }
-                    }
-                    cache.insert(cache_key, fetched_msg.clone());
-                }
-
-                fetched_msg
-            }
-        };
 
         // Get media from message
         let media = msg.media().ok_or("No media in message")?;
@@ -671,21 +662,10 @@ impl TelegramClient {
         message_id: i32,
         source_id: Option<String>,
     ) -> Result<(i64, String), String> {
-        let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
-
         let source = source_id.unwrap_or_else(|| "me".to_string());
         let chat = self.get_chat_by_source_id(&source).await?;
+        let msg = self.get_message_cached(&source, &chat, message_id).await?;
 
-        let msgs = client
-            .get_messages_by_id(&chat, &[message_id])
-            .await
-            .map_err(|e| e.to_string())?;
-        let msg = msgs
-            .first()
-            .ok_or("Message not found")?
-            .as_ref()
-            .ok_or("Message deleted")?;
         match msg.media() {
             Some(grammers_client::types::Media::Document(d)) => Ok((
                 d.size() as i64,
@@ -1184,7 +1164,9 @@ impl TelegramClient {
         *self.password_token.write().await = None;
         *self.cached_me.write().await = None;
         self.chat_cache.write().await.clear();
-        self.message_cache.write().await.clear();
+        let (order, map) = &mut *self.message_cache.write().await;
+        order.clear();
+        map.clear();
 
         self.init().await
     }

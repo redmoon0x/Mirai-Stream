@@ -935,6 +935,39 @@ input::placeholder {
   margin-left: 3px;
 }
 
+/* Download button on movie cards */
+.movie-card__download-btn {
+  position: absolute;
+  bottom: var(--space-sm);
+  right: var(--space-sm);
+  width: 36px;
+  height: 36px;
+  border: none;
+  border-radius: 50%;
+  background: var(--glass-bg);
+  backdrop-filter: blur(8px);
+  color: var(--text-primary);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.2s, transform 0.2s, background 0.2s;
+  z-index: 15;
+  pointer-events: auto;
+}
+
+.movie-card:hover .movie-card__download-btn {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.movie-card__download-btn:hover {
+  background: var(--accent, #f97316);
+  color: white;
+}
+
 /* Handle poster load errors */
 .movie-card.poster-error .movie-card__poster {
   display: none;

@@ -4,10 +4,6 @@
 //! - Handles Telegram Auth & Listing via Tauri Commands
 //! - Handles Streaming via Axum HTTP Server (localhost:8765)
 
-#[cfg(target_os = "macos")]
-#[macro_use]
-extern crate objc;
-
 use rand::RngCore;
 use tauri::State;
 
