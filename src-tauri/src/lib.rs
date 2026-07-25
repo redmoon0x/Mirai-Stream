@@ -187,6 +187,45 @@ async fn open_in_player(player: String, url: String) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+async fn vlc_ensure_installed() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        if [
+            r"C:\Program Files\VideoLAN\VLC\vlc.exe",
+            r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe",
+        ]
+        .iter()
+        .any(|path| std::path::Path::new(path).is_file())
+        {
+            return Ok("installed".to_string());
+        }
+
+        let status = tokio::task::spawn_blocking(|| {
+            std::process::Command::new("winget")
+                .args([
+                    "install", "--id", "VideoLAN.VLC", "--exact", "--silent",
+                    "--accept-package-agreements", "--accept-source-agreements",
+                    "--disable-interactivity",
+                ])
+                .status()
+        })
+        .await
+        .map_err(|e| format!("VLC installer task failed: {e}"))?
+        .map_err(|e| format!("Windows Package Manager is unavailable: {e}"))?;
+
+        if status.success() {
+            Ok("installed".to_string())
+        } else {
+            Err("VLC installation was cancelled or failed.".to_string())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok("system".to_string())
+    }
+}
+
 fn validate_stream_url(url: &str) -> Result<(), String> {
     const PREFIX: &str = "http://127.0.0.1:8765/stream/";
 
@@ -225,9 +264,23 @@ fn launch_player(
 
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = player;
+            if player == "vlc" {
+                command.args([
+                    "--network-caching=5000",
+                    "--http-reconnect",
+                    "--no-video-title-show",
+                ]);
+            }
             command.arg(url);
         }
+
+        // VLC writes decoder diagnostics to its parent's console. They are
+        // useful in VLC's own log viewer but make `tauri dev` look frozen and
+        // can eventually block on a full inherited pipe.
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
 
         match command.spawn() {
             Ok(child) => return Ok(child),
@@ -315,7 +368,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(telegram_client) // Register state
         .manage(backend_auth)
-        .setup(move |_app| {
+        .setup(move |app| {
+            let _ = app;
             // Clone for async tasks
             let client_init = client_for_init.clone();
             let client_server = client_for_server.clone();
@@ -349,6 +403,7 @@ pub fn run() {
             get_backend_token,
             logout,
             open_in_player,
+            vlc_ensure_installed,
             get_watch_progress,
             save_watch_progress,
             get_sources,

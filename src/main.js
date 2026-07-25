@@ -231,7 +231,12 @@ function buildBackendUrl(path, params = {}) {
 
 function buildStreamUrl(messageId, sourceId = null) {
     const quality = getNetworkQuality();
-    return buildBackendUrl(`/stream/${messageId}`, { quality, source: sourceId });
+    const file = mediaFiles.find(item => item.message_id === messageId);
+    return buildBackendUrl(`/stream/${messageId}`, {
+        quality,
+        source: sourceId,
+        filename: file?.file_name || currentFileName,
+    });
 }
 
 function buildDownloadUrl(messageId, sourceId = null, fileName = null) {
@@ -2275,6 +2280,24 @@ async function openPlayerScreen(messageId, fileName, sourceIdOverride = null) {
     currentMessageId = messageId;
     currentFileName = fileName;
 
+    const mediaFile = mediaFiles.find(file => file.message_id === messageId);
+    const sourceId = sourceIdOverride && sourceIdOverride !== 'me'
+        ? sourceIdOverride
+        : (activeSourceId && activeSourceId !== 'me'
+            ? activeSourceId
+            : (mediaFile?.sourceId && mediaFile.sourceId !== 'me' ? mediaFile.sourceId : null));
+    currentStreamUrl = buildStreamUrl(messageId, sourceId);
+    currentPlayerFile = { messageId, fileName, sourceId, streamUrl: currentStreamUrl };
+
+    try {
+        await invoke('vlc_ensure_installed');
+        await invoke('open_in_player', { player: 'vlc', url: currentStreamUrl });
+    } catch (error) {
+        console.error('[Player] Could not launch VLC:', error);
+        alert(`VLC could not be opened.\n\n${error}`);
+    }
+    return;
+
     // Debug: Log what we're working with
     console.log('[Player] Opening file:', {
         messageId,
@@ -2417,9 +2440,13 @@ async function playInApp(playerFile) {
 
     // Remove old cues/subtitle tracks
     clearAllTracks(video);
+    playerState.loadAbort?.abort();
+    playerState.loadAbort = new AbortController();
+    const loadSignal = playerState.loadAbort.signal;
 
-    // Direct playback — WebView2 supports most formats including MKV/HEVC
-    video.src = playerFile.streamUrl;
+    if (await startEmbeddedVlc(playerFile)) {
+        return;
+    }
 
     // Apply saved volume
     video.volume = playerState.volume;
@@ -2437,6 +2464,7 @@ async function playInApp(playerFile) {
             video.currentTime = savedPosition;
         }
         setupInAppAudioTracks(video);
+        setupSubtitleMenu();
     };
     const onCanPlay = () => {
         elements.playerLoading?.classList.remove('is-visible');
@@ -2446,13 +2474,145 @@ async function playInApp(playerFile) {
     };
     const onError = () => {
         elements.playerLoading?.classList.remove('is-visible');
-        showPlayerFallback('The built-in player could not decode this file. Open it in VLC for full codec and audio-track support.');
+        const detail = video.error?.message ? ` (${video.error.message})` : '';
+        showPlayerFallback(`This file could not be decoded by the built-in player${detail}. Try again or open it in VLC.`);
     };
 
-    video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-    video.addEventListener('canplay', onCanPlay, { once: true });
-    video.addEventListener('error', onError, { once: true });
-    video.load();
+    video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true, signal: loadSignal });
+    video.addEventListener('canplay', onCanPlay, { once: true, signal: loadSignal });
+    video.addEventListener('error', onError, { once: true, signal: loadSignal });
+    const isHls = /\.m3u8(?:$|[?#])/i.test(playerFile.streamUrl)
+        || /\.m3u8$/i.test(playerFile.fileName || '');
+    if (isHls && window.Hls?.isSupported()) {
+        const hls = new Hls({
+            enableWorker: true,
+            startLevel: -1,
+            capLevelToPlayerSize: true,
+            maxBufferLength: 60,
+            backBufferLength: 30,
+        });
+        playerState.hls = hls;
+        hls.attachMedia(video);
+        hls.on(Hls.Events.MEDIA_ATTACHED, () => hls.loadSource(playerFile.streamUrl));
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            setupHlsAudioTracks(hls);
+            video.play().catch(() => {});
+        });
+        hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => setupHlsAudioTracks(hls));
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+            if (!data.fatal) return;
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                hls.startLoad();
+            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                hls.recoverMediaError();
+            } else {
+                hls.destroy();
+                playerState.hls = null;
+                onError();
+            }
+        });
+    } else {
+        video.src = playerFile.streamUrl;
+        video.load();
+    }
+}
+
+function getVlcSurfaceRect() {
+    const scale = window.devicePixelRatio || 1;
+    const topBar = document.querySelector('.player-top-bar');
+    const bottomBar = document.querySelector('.player-bottom-bar');
+    const top = Math.ceil(topBar?.getBoundingClientRect().bottom || 72);
+    const bottomTop = Math.floor(bottomBar?.getBoundingClientRect().top || (window.innerHeight - 112));
+    return [
+        0,
+        Math.round(top * scale),
+        Math.round(window.innerWidth * scale),
+        Math.max(1, Math.round((bottomTop - top) * scale)),
+    ];
+}
+
+async function startEmbeddedVlc(playerFile) {
+    try {
+        elements.playerLoading?.classList.add('is-visible');
+        const loadingText = elements.playerLoading?.querySelector('.player-loading__text');
+        if (loadingText) loadingText.textContent = 'Preparing VLC media engine...';
+        await invoke('vlc_ensure_installed');
+        if (loadingText) loadingText.textContent = 'Loading...';
+        await invoke('vlc_start', { url: playerFile.streamUrl, rect: getVlcSurfaceRect() });
+        playerState.engine = 'vlc';
+        elements.playerScreen?.classList.add('player-screen--vlc');
+        elements.videoPlayer.style.visibility = 'hidden';
+        await invoke('vlc_volume', { volume: Math.round(playerState.volume * 100) });
+        await invoke('vlc_mute', { muted: playerState.muted });
+
+        const savedPosition = getSavedPosition(playerFile.messageId);
+        if (savedPosition > 5) {
+            await invoke('vlc_seek', { milliseconds: Math.round(savedPosition * 1000) });
+        }
+
+        clearInterval(playerState.vlcPoll);
+        playerState.vlcPoll = setInterval(pollVlcStatus, 350);
+        window.addEventListener('resize', resizeEmbeddedVlc);
+        await pollVlcStatus();
+        return true;
+    } catch (error) {
+        console.warn('[Player] Embedded VLC unavailable, using WebView player:', error);
+        const loadingText = elements.playerLoading?.querySelector('.player-loading__text');
+        if (loadingText) loadingText.textContent = 'Loading...';
+        await invoke('vlc_stop').catch(() => {});
+        playerState.engine = 'web';
+        elements.playerScreen?.classList.remove('player-screen--vlc');
+        elements.videoPlayer.style.visibility = '';
+        return false;
+    }
+}
+
+async function pollVlcStatus() {
+    if (playerState.engine !== 'vlc') return;
+    try {
+        const status = await invoke('vlc_status');
+        playerState.isPlaying = status.playing;
+        playerState.currentTime = status.time / 1000;
+        playerState.duration = status.duration / 1000;
+        playerState.volume = status.volume / 100;
+        playerState.buffered = playerState.currentTime;
+        updatePlayPauseIcon(status.playing);
+        updateProgressBar();
+        updateBufferedBar();
+        updateTimeDisplay();
+        updateVlcAudioTracks(status.audioTracks, status.audioTrack);
+        elements.playerLoading?.classList.toggle('is-visible', status.duration <= 0);
+    } catch (error) {
+        console.warn('[Player] VLC status failed:', error);
+    }
+}
+
+function updateVlcAudioTracks(tracks, activeId) {
+    const signature = JSON.stringify(tracks);
+    if (signature === playerState.vlcTrackSignature && activeId === playerState.vlcAudioTrack) return;
+    playerState.vlcTrackSignature = signature;
+    playerState.vlcAudioTrack = activeId;
+    const list = document.getElementById('audio-track-list');
+    if (!list || !elements.audioTrackSelector) return;
+    list.innerHTML = '';
+    tracks.forEach((track, index) => {
+        const button = document.createElement('button');
+        button.className = 'player-menu__item' + (track.id === activeId ? ' active' : '');
+        button.textContent = track.name || `Track ${index + 1}`;
+        button.onclick = async () => {
+            await invoke('vlc_audio_track', { id: track.id });
+            playerState.vlcTrackSignature = '';
+            closeAllMenus();
+        };
+        list.appendChild(button);
+    });
+    elements.audioTrackSelector.style.display = tracks.length > 1 ? 'block' : 'none';
+}
+
+function resizeEmbeddedVlc() {
+    if (playerState.engine === 'vlc') {
+        invoke('vlc_resize', { rect: getVlcSurfaceRect() }).catch(() => {});
+    }
 }
 
 function setupHlsAudioTracks(hls) {
@@ -2468,12 +2628,13 @@ function setupHlsAudioTracks(hls) {
     trackList.innerHTML = '';
     audioTracks.forEach((track, i) => {
         const btn = document.createElement('button');
-        btn.className = 'player-menu__item' + (track.default ? ' active' : '');
+        btn.className = 'player-menu__item' + (i === hls.audioTrack || (hls.audioTrack < 0 && track.default) ? ' active' : '');
         btn.textContent = track.name || track.lang || `Track ${i + 1}`;
         btn.onclick = () => {
             hls.audioTrack = i;
             trackList.querySelectorAll('.player-menu__item').forEach(b => b.classList.remove('active'));
             btn.classList.add('active');
+            closeAllMenus();
         };
         trackList.appendChild(btn);
     });
@@ -2491,20 +2652,21 @@ function setupInAppAudioTracks(video) {
         return;
     }
 
+    // WebView2/Chromium exposes multiple audioTracks for MKV files but does
+    // not actually switch decoded audio when `enabled` is toggled, so a
+    // per-track picker here would look functional without working. Point
+    // people at VLC instead, which has its own demuxer and really does it.
     trackList.innerHTML = '';
-    for (let i = 0; i < tracks.length; i++) {
-        const btn = document.createElement('button');
-        btn.className = 'player-menu__item' + (tracks[i].enabled ? ' active' : '');
-        btn.textContent = tracks[i].label || tracks[i].language || `Track ${i + 1}`;
-        btn.onclick = () => {
-            for (let j = 0; j < tracks.length; j++) {
-                tracks[j].enabled = j === i;
-            }
-            trackList.querySelectorAll('.player-menu__item').forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
-        };
-        trackList.appendChild(btn);
-    }
+    const notice = document.createElement('div');
+    notice.className = 'player-menu__item player-menu__item--notice';
+    notice.textContent = `This file has ${tracks.length} audio tracks. In-app switching isn't supported yet — open in VLC for full track support.`;
+    trackList.appendChild(notice);
+
+    const vlcBtn = document.createElement('button');
+    vlcBtn.className = 'player-menu__item';
+    vlcBtn.textContent = 'Open in VLC';
+    vlcBtn.onclick = () => openCurrentInExternalPlayer('Multiple audio tracks require VLC.');
+    trackList.appendChild(vlcBtn);
 
     selector.style.display = 'block';
 }
@@ -2539,7 +2701,12 @@ async function openCurrentInExternalPlayer(reason = '') {
 function closePlayerScreen() {
     const video = elements.videoPlayer;
     stopProgressTracking();
-    stopPlayerControls();
+    clearInterval(playerState.vlcPoll);
+    playerState.vlcPoll = null;
+    window.removeEventListener('resize', resizeEmbeddedVlc);
+    if (playerState.engine === 'vlc') invoke('vlc_stop').catch(() => {});
+    playerState.engine = 'web';
+    elements.playerScreen?.classList.remove('player-screen--vlc');
 
     // Cleanup HLS instance
     if (playerState.hls) {
@@ -2548,7 +2715,10 @@ function closePlayerScreen() {
     }
 
     if (video) {
+        playerState.loadAbort?.abort();
+        playerState.loadAbort = null;
         video.pause();
+        video.style.visibility = '';
         video.removeAttribute('src');
         video.load();
     }
@@ -2585,11 +2755,18 @@ const playerState = {
     audioMenuOpen: false,
     speedMenuOpen: false,
     externalSubtitles: [],
+    controlsInitialized: false,
+    loadAbort: null,
+    engine: 'web',
+    vlcPoll: null,
+    vlcTrackSignature: '',
+    vlcAudioTrack: -1,
 };
 
 function startPlayerControls() {
     const video = elements.videoPlayer;
-    if (!video) return;
+    if (!video || playerState.controlsInitialized) return;
+    playerState.controlsInitialized = true;
 
     // Video events
     video.addEventListener('play', onPlayerPlay);
@@ -2714,6 +2891,10 @@ function stopPlayerControls() {
 // ---- Playback Controls ----
 
 function togglePlayPause() {
+    if (playerState.engine === 'vlc') {
+        invoke(playerState.isPlaying ? 'vlc_pause' : 'vlc_play').catch(console.error);
+        return;
+    }
     const video = elements.videoPlayer;
     if (!video) return;
     if (video.paused || video.ended) {
@@ -2755,6 +2936,12 @@ function updatePlayPauseIcon(playing) {
 }
 
 function skip(seconds) {
+    if (playerState.engine === 'vlc') {
+        const target = Math.max(0, Math.min(playerState.duration, playerState.currentTime + seconds));
+        invoke('vlc_seek', { milliseconds: Math.round(target * 1000) }).catch(console.error);
+        showSkipIndicator(seconds > 0 ? `+${seconds}s` : `${seconds}s`);
+        return;
+    }
     const video = elements.videoPlayer;
     if (!video || !isFinite(video.duration)) return;
     video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + seconds));
@@ -2778,7 +2965,11 @@ function setPlaybackRate(rate) {
     const video = elements.videoPlayer;
     if (!video) return;
     playerState.playbackRate = rate;
-    video.playbackRate = rate;
+    if (playerState.engine === 'vlc') {
+        invoke('vlc_rate', { rate }).catch(console.error);
+    } else {
+        video.playbackRate = rate;
+    }
 
     // Update speed menu active state
     document.querySelectorAll('#speed-track-list .player-menu__item').forEach(btn => {
@@ -2791,6 +2982,13 @@ function setPlaybackRate(rate) {
 function toggleMute() {
     const video = elements.videoPlayer;
     if (!video) return;
+    if (playerState.engine === 'vlc') {
+        playerState.muted = !playerState.muted;
+        invoke('vlc_mute', { muted: playerState.muted }).catch(console.error);
+        updateVolumeIcon();
+        updateVolumeSlider();
+        return;
+    }
     video.muted = !video.muted;
     if (video.muted) {
         playerState.muted = true;
@@ -2809,6 +3007,16 @@ function onVolumeChange(e) {
     const video = elements.videoPlayer;
     if (!video) return;
     const vol = parseFloat(e.target.value);
+    if (playerState.engine === 'vlc') {
+        playerState.volume = vol;
+        playerState.muted = vol === 0;
+        invoke('vlc_volume', { volume: Math.round(vol * 100) }).catch(console.error);
+        invoke('vlc_mute', { muted: playerState.muted }).catch(console.error);
+        updateVolumeIcon();
+        localStorage.setItem('mirai_volume', vol.toString());
+        localStorage.setItem('mirai_muted', playerState.muted.toString());
+        return;
+    }
     video.volume = vol;
     playerState.volume = vol;
     video.muted = vol === 0;
@@ -2840,9 +3048,11 @@ function updateVolumeIcon() {
     if (mute) mute.style.display = 'none';
 
     const video = elements.videoPlayer;
-    if (!video || video.muted || video.volume === 0) {
+    const muted = playerState.engine === 'vlc' ? playerState.muted : (!video || video.muted);
+    const volume = playerState.engine === 'vlc' ? playerState.volume : (video?.volume || 0);
+    if (muted || volume === 0) {
         if (mute) mute.style.display = 'block';
-    } else if (video.volume < 0.5) {
+    } else if (volume < 0.5) {
         if (low) low.style.display = 'block';
     } else {
         if (high) high.style.display = 'block';
@@ -2853,7 +3063,9 @@ function updateVolumeSlider() {
     const slider = document.getElementById('player-volume-slider');
     const video = elements.videoPlayer;
     if (slider && video) {
-        slider.value = video.muted ? 0 : video.volume;
+        slider.value = playerState.engine === 'vlc'
+            ? (playerState.muted ? 0 : playerState.volume)
+            : (video.muted ? 0 : video.volume);
     }
 }
 
@@ -2935,22 +3147,28 @@ function formatPlayerTime(seconds) {
 function onProgressClick(e) {
     const bar = document.getElementById('player-progress-bar');
     const video = elements.videoPlayer;
-    if (!bar || !video || !isFinite(video.duration)) return;
+    const duration = playerState.engine === 'vlc' ? playerState.duration : video?.duration;
+    if (!bar || !isFinite(duration)) return;
 
     const rect = bar.getBoundingClientRect();
     const pos = (e.clientX - rect.left) / rect.width;
-    video.currentTime = pos * video.duration;
+    if (playerState.engine === 'vlc') {
+        invoke('vlc_seek', { milliseconds: Math.round(pos * duration * 1000) }).catch(console.error);
+    } else {
+        video.currentTime = pos * duration;
+    }
 }
 
 function onProgressHover(e) {
     const bar = document.getElementById('player-progress-bar');
     const tooltip = document.getElementById('player-progress-tooltip');
     const video = elements.videoPlayer;
-    if (!bar || !tooltip || !video || !isFinite(video.duration)) return;
+    const duration = playerState.engine === 'vlc' ? playerState.duration : video?.duration;
+    if (!bar || !tooltip || !isFinite(duration)) return;
 
     const rect = bar.getBoundingClientRect();
     const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    tooltip.textContent = formatPlayerTime(pos * video.duration);
+    tooltip.textContent = formatPlayerTime(pos * duration);
     tooltip.style.left = (pos * 100) + '%';
 }
 
@@ -2961,7 +3179,8 @@ function onProgressLeave() {
 function onProgressMouseDown(e) {
     const bar = document.getElementById('player-progress-bar');
     const video = elements.videoPlayer;
-    if (!bar || !video || !isFinite(video.duration)) return;
+    const duration = playerState.engine === 'vlc' ? playerState.duration : video?.duration;
+    if (!bar || !isFinite(duration)) return;
 
     playerState.isSeeking = true;
 
@@ -2970,7 +3189,7 @@ function onProgressMouseDown(e) {
         const pos = Math.max(0, Math.min(1, (evt.clientX - rect.left) / rect.width));
         const played = document.getElementById('player-progress-played');
         if (played) played.style.width = (pos * 100) + '%';
-        updateTimeDisplayAt(pos * video.duration);
+        updateTimeDisplayAt(pos * duration);
     };
 
     const release = () => {
@@ -2984,7 +3203,11 @@ function onProgressMouseDown(e) {
         const played = document.getElementById('player-progress-played');
         if (played) {
             const pct = parseFloat(played.style.width) / 100;
-            video.currentTime = pct * video.duration;
+            if (playerState.engine === 'vlc') {
+                invoke('vlc_seek', { milliseconds: Math.round(pct * duration * 1000) }).catch(console.error);
+            } else {
+                video.currentTime = pct * duration;
+            }
         }
     };
 
@@ -3012,6 +3235,7 @@ function showControls() {
 
 function scheduleHideControls() {
     clearTimeout(playerState.controlsTimeout);
+    if (playerState.engine === 'vlc') return;
     if (!playerState.isPlaying) return; // Keep visible when paused
     playerState.controlsTimeout = setTimeout(hideControls, 3000);
 }
@@ -3045,6 +3269,7 @@ function onFullscreenChange() {
         btn.querySelector('.icon-enter-fs').style.display = playerState.isFullscreen ? 'none' : 'block';
         btn.querySelector('.icon-exit-fs').style.display = playerState.isFullscreen ? 'block' : 'none';
     }
+    setTimeout(resizeEmbeddedVlc, 50);
 }
 
 // ---- PiP ----
@@ -3075,6 +3300,7 @@ function toggleMenu(type) {
         else playerState.speedMenuOpen = true;
     }
     showControls();
+    requestAnimationFrame(resizeEmbeddedVlc);
 }
 
 function closeAllMenus() {
@@ -3082,6 +3308,7 @@ function closeAllMenus() {
     playerState.audioMenuOpen = false;
     playerState.subtitleMenuOpen = false;
     playerState.speedMenuOpen = false;
+    requestAnimationFrame(resizeEmbeddedVlc);
 }
 
 function onDocumentClick(e) {
@@ -3316,6 +3543,15 @@ function onPlayerKeydown(e) {
 function adjustVolume(delta) {
     const video = elements.videoPlayer;
     if (!video) return;
+    if (playerState.engine === 'vlc') {
+        playerState.volume = Math.max(0, Math.min(1, playerState.volume + delta));
+        playerState.muted = false;
+        invoke('vlc_volume', { volume: Math.round(playerState.volume * 100) }).catch(console.error);
+        invoke('vlc_mute', { muted: false }).catch(console.error);
+        updateVolumeIcon();
+        updateVolumeSlider();
+        return;
+    }
     video.volume = Math.max(0, Math.min(1, video.volume + delta));
     video.muted = false;
     playerState.volume = video.volume;
@@ -3326,6 +3562,12 @@ function adjustVolume(delta) {
 
 function seekToPercent(pct) {
     const video = elements.videoPlayer;
+    if (playerState.engine === 'vlc') {
+        if (isFinite(playerState.duration)) {
+            invoke('vlc_seek', { milliseconds: Math.round((pct / 100) * playerState.duration * 1000) }).catch(console.error);
+        }
+        return;
+    }
     if (!video || !isFinite(video.duration)) return;
     video.currentTime = (pct / 100) * video.duration;
 }

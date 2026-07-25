@@ -1,6 +1,6 @@
 [package]
 name = "mirai-stream"
-version = "0.2.0"
+version = "0.2.1"
 description = "Mirai Stream - Your Cloud Cinema"
 authors = ["Deviprasad Shetty"]
 edition = "2021"
@@ -46,6 +46,7 @@ rand = "0.8"
 
 # Async streaming
 async-stream = "0.3"
+
 
 
 

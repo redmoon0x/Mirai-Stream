@@ -3418,6 +3418,28 @@ input::placeholder {
   background: #000;
 }
 
+.player-screen--vlc .player-controls-overlay {
+  opacity: 1;
+  pointer-events: none;
+}
+
+.player-screen--vlc .player-top-bar,
+.player-screen--vlc .player-bottom-bar {
+  pointer-events: auto;
+  background: #050505;
+}
+
+.player-screen--vlc .player-top-actions .player-menu.open {
+  position: static;
+  margin: 0 0 0 8px;
+  max-height: 180px;
+}
+
+.player-screen--vlc .player-center-play,
+.player-screen--vlc .player-loading {
+  display: none;
+}
+
 /* Center play button */
 .player-center-play {
   position: absolute;
@@ -3775,6 +3797,19 @@ input::placeholder {
   background: #e50914;
   border-radius: 50%;
   flex-shrink: 0;
+}
+
+.player-menu__item--notice {
+  cursor: default;
+  color: rgba(255,255,255,0.55);
+  font-size: 0.8em;
+  line-height: 1.4;
+  white-space: normal;
+}
+
+.player-menu__item--notice:hover {
+  background: none;
+  color: rgba(255,255,255,0.55);
 }
 
 /* ---- Loading Overlay ---- */

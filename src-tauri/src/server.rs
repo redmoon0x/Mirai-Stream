@@ -168,7 +168,7 @@ fn require_token(provided: Option<&str>, expected: &str) -> Result<(), StatusCod
     }
 }
 
-fn content_type_for_mime<'a>(mime_type: &'a str) -> &'a str {
+fn content_type_for_media<'a>(mime_type: &'a str, filename: Option<&str>) -> &'a str {
     match mime_type {
         "video/mp4" => "video/mp4",
         "video/webm" => "video/webm",
@@ -178,7 +178,21 @@ fn content_type_for_mime<'a>(mime_type: &'a str) -> &'a str {
         "audio/ogg" => "audio/ogg",
         "audio/webm" => "audio/webm",
         _ if mime_type.starts_with("video/") || mime_type.starts_with("audio/") => mime_type,
-        _ => "application/octet-stream",
+        _ => match filename
+            .and_then(|name| name.rsplit('.').next())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("mp4") | Some("m4v") => "video/mp4",
+            Some("webm") => "video/webm",
+            Some("mkv") => "video/x-matroska",
+            Some("mov") => "video/quicktime",
+            Some("m3u8") => "application/vnd.apple.mpegurl",
+            Some("mp3") => "audio/mpeg",
+            Some("m4a") | Some("aac") => "audio/mp4",
+            Some("ogg") | Some("oga") => "audio/ogg",
+            _ => "application/octet-stream",
+        },
     }
 }
 
@@ -237,7 +251,16 @@ async fn stream_video(
 
         while current_offset < prefetch_end {
             let remaining = prefetch_end - current_offset;
-            let chunk_limit = remaining.min(CHUNK_SIZE) as i32;
+            // Finish an unaligned Telegram block first. All subsequent reads
+            // then start on a 512 KiB boundary and need exactly one MTProto
+            // request instead of downloading and discarding overlapping data.
+            let offset_in_chunk = current_offset % CHUNK_SIZE;
+            let bytes_to_boundary = if offset_in_chunk == 0 {
+                CHUNK_SIZE
+            } else {
+                CHUNK_SIZE - offset_in_chunk
+            };
+            let chunk_limit = remaining.min(bytes_to_boundary).min(CHUNK_SIZE) as i32;
 
             match prefetch_client
                 .stream_file_chunk(id, prefetch_source.clone(), current_offset, chunk_limit)
@@ -304,7 +327,11 @@ async fn stream_video(
 
     let mut response = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, content_type_for_mime(&mime_type))
+        .header(
+            header::CONTENT_TYPE,
+            content_type_for_media(&mime_type, query.filename.as_deref()),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, content_length);
 
@@ -495,6 +522,26 @@ mod tests {
         assert_eq!(
             parse_range(Some("bytes=1-2,3-4"), 100).unwrap_err(),
             StatusCode::RANGE_NOT_SATISFIABLE
+        );
+    }
+
+    #[test]
+    fn content_type_uses_filename_when_telegram_mime_is_generic() {
+        assert_eq!(
+            content_type_for_media("application/octet-stream", Some("movie.MP4")),
+            "video/mp4"
+        );
+        assert_eq!(
+            content_type_for_media("unknown", Some("movie.webm")),
+            "video/webm"
+        );
+    }
+
+    #[test]
+    fn content_type_prefers_valid_telegram_mime() {
+        assert_eq!(
+            content_type_for_media("video/mp4", Some("misleading.mkv")),
+            "video/mp4"
         );
     }
 }

@@ -7,8 +7,8 @@
     The Last Streaming App You Will Ever Need.
   </p>
 
-  [![Release](https://img.shields.io/github/v/release/teledrive/mirai-stream?style=flat-square&color=10b981&label=STABLE)](https://github.com/teledrive/mirai-stream)
-  [![Platform](https://img.shields.io/badge/PLATFORM-WINDOWS-blue?style=flat-square&logo=windows&logoColor=white)](https://github.com/teledrive/mirai-stream)
+  [![Release](https://img.shields.io/github/v/release/deviprasadshetty-dev/Mirai-Stream?style=flat-square&color=10b981&label=STABLE)](https://github.com/deviprasadshetty-dev/Mirai-Stream/releases)
+  [![Platform](https://img.shields.io/badge/PLATFORM-WINDOWS-blue?style=flat-square&logo=windows&logoColor=white)](https://github.com/deviprasadshetty-dev/Mirai-Stream/releases)
   [![Performance](https://img.shields.io/badge/RUST-BLAZING%20FAST-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 
   <br>
@@ -32,24 +32,26 @@ We built the answer. A native, ultra-lightweight application that bridges the ga
 ## 💎 Why Mirai Stream is Unrivaled
 
 ### 1. 🚀 **Infinite. Instant. Intelligent.**
-Forget hard drives. Forget expensive cloud subscriptions. Mirai Stream leverages the **unlimited storage** of Telegram. Upload a 4K movie to your Saved Messages, and watch it instantly on Mirai Stream without downloading a single byte.
-*   **Zero Waiting**: Our proprietary Rust-based streaming engine buffers aggressively and plays instantly.
-*   **Original Quality**: No compression. No transcoding. Watch your media exactly as it was meant to be seen—Bitrate unmodified.
+Forget hard drives. Forget expensive cloud subscriptions. Mirai Stream leverages the **unlimited storage** of Telegram. Upload a 4K movie to Saved Messages (or any channel/group you add as a source), and watch it instantly on Mirai Stream without downloading a single byte first.
+*   **Zero Waiting**: A Rust-based streaming engine (Axum + MTProto) buffers ahead and plays instantly.
+*   **Original Quality**: No compression. No transcoding. Watch your media exactly as it was meant to be seen — bitrate unmodified.
+*   **Multiple Sources**: Not just Saved Messages — search and add any Telegram channel or group as a media source, and browse each one separately.
 
 ### 2. ⚡ **Native Performance (Goodbye, Electron bloat)**
-While other apps eat your RAM for breakfast, Mirai Stream sips it. Built on **Tauri and Rust**, our backend is bulletproof, secure, and incredibly fast. 
+While other apps eat your RAM for breakfast, Mirai Stream sips it. Built on **Tauri and Rust**, our backend is bulletproof, secure, and incredibly fast.
 *   **Start Time**: Measured in milliseconds.
 *   **Footprint**: A fraction of the size of traditional media players.
 
 ### 3. 🎨 **A UI That Actually Cares**
 We didn't just dump a list of files. We crafted a **Cinema Experience**.
-*   **Auto-MetaData**: Mirai Stream automatically identifies your movies, pulling high-res posters, plot summaries, and ratings from OMDB.
+*   **Built-in Player**: An in-app HLS.js video player with full playback controls, audio-track switching, and subtitles — no external app required.
+*   **Auto-Metadata**: Mirai Stream automatically identifies your movies and shows, pulling posters, plot summaries, and ratings straight from IMDb.
 *   **Immersive Design**: A "Zinc & Emerald" dark theme that looks stunning on OLED displays.
-*   **Focus Mode**: Distraction-free viewing that puts the content front and center.
+*   **Resume Anywhere**: Watch progress is saved to your own Telegram Saved Messages, so picking up where you left off works on any device you log in from — no account or server needed.
 
 ### 4. 🔒 **Privacy is Absolute**
 Mirai Stream has **NO servers**. We don't see what you watch. We don't track your library.
-*   **Direct-to-Telegram**: The app communicates directly with Telegram's MTProto API using your own credentials.
+*   **Direct-to-Telegram**: The app communicates directly with Telegram's MTProto API.
 *   **Local-First**: Your session, your cache, and your preferences live on your machine. Period.
 
 ---
@@ -67,17 +69,44 @@ Mirai Stream has **NO servers**. We don't see what you watch. We don't track you
 ---
 
 ## 🛠️ Power User Features
-*   **External Player Support**: Love the upscale shaders in **MPV** or **VLC**? One click streams your content directly to them.
-*   **Smart Caching**: We intelligently cache chunks so scrubbing is instant.
+*   **External Player Support**: Love the upscale shaders in **MPV** or **VLC**? One click streams your content directly to them instead of the built-in player.
+*   **Download**: Save a file straight to disk instead of streaming it.
+*   **Smart Caching**: Recently-fetched message metadata is cached so scrubbing and re-opening a title is instant.
 *   **Resume Playback**: Pick up exactly where you left off, every time.
 
 ---
 
 ## 🏁 Get Started in 30 Seconds
 
-1.  **Download** the latest installer from Releases.
-2.  **Login** with your Telegram phone number (Direct authentication).
+1.  **Download** the latest installer (`.msi` or `.exe`) from [Releases](https://github.com/deviprasadshetty-dev/Mirai-Stream/releases).
+2.  **Login** with your Telegram phone number (direct MTProto authentication — no third-party account needed).
 3.  **Watch**. That's it. Your library is already there waiting for you.
+
+---
+
+## 🧑‍💻 Build From Source
+
+```bash
+git clone https://github.com/deviprasadshetty-dev/Mirai-Stream.git
+cd Mirai-Stream
+npm install
+```
+
+Create a `.env` file in the project root with your own Telegram API credentials from [my.telegram.org](https://my.telegram.org):
+
+```
+API_ID=your_api_id_here
+API_HASH=your_api_hash_here
+```
+
+Then run it:
+
+```bash
+npm run tauri dev     # development
+npm run tauri build   # release installer (.msi / .exe)
+```
+
+`.env` is only needed at build time — `build.rs` bakes the credentials straight into the compiled binary, so anyone you share the built installer with can log in without setting anything up themselves.
 
 ---
 
