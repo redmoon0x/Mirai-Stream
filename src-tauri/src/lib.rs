@@ -12,7 +12,7 @@ mod server;
 mod telegram;
 
 use telegram::{
-    AuthState, MediaFile, MediaSource, SourcesConfig, TelegramClient, WatchProgressData,
+    AuthState, MediaFile, MediaSource, OfflineFile, QrAuthState, SourcesConfig, TelegramClient, WatchProgressData,
 };
 
 #[derive(Clone)]
@@ -63,6 +63,21 @@ async fn wait_for_client_ready(client: State<'_, TelegramClient>) -> Result<bool
 #[tauri::command]
 async fn send_phone(client: State<'_, TelegramClient>, phone: String) -> Result<AuthState, String> {
     client.send_code(phone).await
+}
+
+#[tauri::command]
+async fn download_offline(client: State<'_, TelegramClient>, message_id: i32, source_id: Option<String>, file_name: String) -> Result<OfflineFile, String> {
+    client.download_offline(message_id, source_id, file_name).await
+}
+
+#[tauri::command]
+async fn list_offline_files(client: State<'_, TelegramClient>) -> Result<Vec<OfflineFile>, String> {
+    client.list_offline_files().await
+}
+
+#[tauri::command]
+async fn start_qr_login(client: State<'_, TelegramClient>) -> Result<QrAuthState, String> {
+    client.start_qr_login().await
 }
 
 #[tauri::command]
@@ -394,6 +409,9 @@ pub fn run() {
             check_auth_state,
             wait_for_client_ready,
             send_phone,
+            download_offline,
+            list_offline_files,
+            start_qr_login,
             send_code,
             send_password,
             get_user_me,

@@ -2,6 +2,9 @@ use grammers_client::types::photo_sizes::PhotoSize;
 use grammers_client::types::{Chat, LoginToken, Message, PasswordToken, User};
 use grammers_client::{Client, Config, InitParams, SignInError};
 use grammers_session::Session;
+use grammers_tl_types as tl;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use qrcode::{render::svg, QrCode};
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -19,6 +22,7 @@ pub struct TelegramClient {
     login_token: Arc<RwLock<Option<LoginToken>>>, // Store the token object
     password_token: Arc<RwLock<Option<PasswordToken>>>, // Store the 2FA token
     session_path: Arc<RwLock<Option<PathBuf>>>,   // Path to save session
+    qr_dc_id: Arc<RwLock<i32>>,                   // DC currently handling QR authorization
 
     // OPTIMIZATION: Cache for get_me() result to avoid repeated API calls
     cached_me: Arc<RwLock<Option<User>>>,
@@ -39,6 +43,15 @@ pub struct AuthState {
 }
 
 #[derive(serde::Serialize, Debug)]
+pub struct QrAuthState {
+    pub success: bool,
+    pub step: String, // "scan", "waiting", "ready"
+    pub qr_svg: Option<String>,
+    pub expires: Option<i32>,
+    pub error: Option<String>,
+}
+
+#[derive(serde::Serialize, Debug)]
 pub struct MediaFile {
     pub message_id: i32,
     pub file_name: String,
@@ -46,6 +59,15 @@ pub struct MediaFile {
     pub mime_type: String,
     pub duration: Option<i32>,
     pub has_thumb: bool, // Indicates if Telegram thumbnail is available
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct OfflineFile {
+    pub message_id: i32,
+    pub source_id: String,
+    pub file_name: String,
+    pub file_size: i64,
+    pub local_path: String,
 }
 
 // Watch progress marker for identifying the data message in Saved Messages
@@ -87,6 +109,123 @@ pub struct SourcesConfig {
 }
 
 impl TelegramClient {
+    fn downloads_path() -> Result<PathBuf, String> {
+        let path = Self::get_session_path()
+            .parent()
+            .ok_or("Invalid application data path")?
+            .join("downloads");
+        std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
+    pub async fn download_offline(
+        &self,
+        message_id: i32,
+        source_id: Option<String>,
+        file_name: String,
+    ) -> Result<OfflineFile, String> {
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+        let source = source_id.unwrap_or_else(|| "me".to_string());
+        let (file_size, _) = self.get_file_info(message_id, Some(source.clone())).await?;
+        let safe_name: String = file_name.chars().map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c }
+        }).collect();
+        let key = format!("{}_{}_{}", source.replace(|c: char| !c.is_ascii_alphanumeric(), "_"), message_id, safe_name);
+        let final_path = Self::downloads_path()?.join(&key);
+        let part_path = final_path.with_extension(format!("{}part", final_path.extension().and_then(|x| x.to_str()).map(|x| format!("{x}.")).unwrap_or_default()));
+        let mut offset = tokio::fs::metadata(&part_path).await.map(|m| m.len() as i64).unwrap_or(0);
+        if offset > file_size {
+            tokio::fs::remove_file(&part_path).await.map_err(|e| e.to_string())?;
+            offset = 0;
+        }
+        let mut output = tokio::fs::OpenOptions::new().create(true).write(true).open(&part_path).await.map_err(|e| e.to_string())?;
+        output.seek(std::io::SeekFrom::Start(offset as u64)).await.map_err(|e| e.to_string())?;
+        const CHUNK_SIZE: i64 = 524_288;
+        const PARALLEL_CHUNKS: i64 = 4;
+        // Partial files are normally chunk-aligned. If an older/incomplete write is not,
+        // truncate back to the last complete block so parallel requests never overlap.
+        let aligned_offset = offset - (offset % CHUNK_SIZE);
+        if aligned_offset != offset {
+            output.set_len(aligned_offset as u64).await.map_err(|e| e.to_string())?;
+            output.seek(std::io::SeekFrom::Start(aligned_offset as u64)).await.map_err(|e| e.to_string())?;
+            offset = aligned_offset;
+        }
+        while offset < file_size {
+            let batch_start = offset;
+            let mut tasks = tokio::task::JoinSet::new();
+            for index in 0..PARALLEL_CHUNKS {
+                let chunk_offset = batch_start + index * CHUNK_SIZE;
+                if chunk_offset >= file_size { break; }
+                let client = self.clone();
+                let source = source.clone();
+                tasks.spawn(async move {
+                    let bytes = client
+                        .stream_file_chunk(message_id, Some(source), chunk_offset, CHUNK_SIZE as i32)
+                        .await?;
+                    Ok::<_, String>((chunk_offset, bytes))
+                });
+            }
+            let mut chunks = Vec::new();
+            while let Some(result) = tasks.join_next().await {
+                chunks.push(result.map_err(|e| e.to_string())??);
+            }
+            chunks.sort_by_key(|(chunk_offset, _)| *chunk_offset);
+            for (chunk_offset, bytes) in chunks {
+                if chunk_offset != offset || bytes.is_empty() {
+                    return Err("Telegram returned an incomplete download block".into());
+                }
+                output.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                offset += bytes.len() as i64;
+            }
+        }
+        if offset < file_size { return Err("Telegram returned an incomplete download".into()); }
+        output.flush().await.map_err(|e| e.to_string())?;
+        drop(output);
+        tokio::fs::rename(&part_path, &final_path).await.map_err(|e| e.to_string())?;
+        let item = OfflineFile {
+            message_id,
+            source_id: source,
+            file_name,
+            file_size,
+            local_path: final_path.to_string_lossy().to_string(),
+        };
+        let metadata_path = final_path.with_extension(format!("{}mirai.json", final_path.extension().and_then(|x| x.to_str()).map(|x| format!("{x}.")).unwrap_or_default()));
+        tokio::fs::write(metadata_path, serde_json::to_vec(&item).map_err(|e| e.to_string())?).await.map_err(|e| e.to_string())?;
+        Ok(item)
+    }
+
+    pub async fn list_offline_files(&self) -> Result<Vec<OfflineFile>, String> {
+        let mut result = Vec::new();
+        let mut entries = tokio::fs::read_dir(Self::downloads_path()?).await.map_err(|e| e.to_string())?;
+        while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
+            let path = entry.path();
+            if path.to_string_lossy().ends_with(".mirai.json") {
+                if let Ok(data) = tokio::fs::read(&path).await {
+                    if let Ok(item) = serde_json::from_slice::<OfflineFile>(&data) {
+                        if std::path::Path::new(&item.local_path).exists() { result.push(item); }
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+    fn api_credentials() -> Result<(i32, String), String> {
+        let api_id = if let Some(id) = option_env!("RELEASE_API_ID") {
+            id.parse()
+                .map_err(|_| "RELEASE_API_ID must be a valid integer")?
+        } else {
+            std::env::var("API_ID")
+                .map_err(|_| "API_ID environment variable not found")?
+                .parse()
+                .map_err(|_| "API_ID must be a valid integer")?
+        };
+        let api_hash = option_env!("RELEASE_API_HASH")
+            .map(str::to_string)
+            .or_else(|| std::env::var("API_HASH").ok())
+            .ok_or("API_HASH environment variable not found")?;
+        Ok((api_id, api_hash))
+    }
+
     pub fn new() -> Self {
         Self {
             client: Arc::new(RwLock::new(None)),
@@ -94,6 +233,7 @@ impl TelegramClient {
             login_token: Arc::new(RwLock::new(None)),
             password_token: Arc::new(RwLock::new(None)),
             session_path: Arc::new(RwLock::new(None)),
+            qr_dc_id: Arc::new(RwLock::new(2)),
             cached_me: Arc::new(RwLock::new(None)),
             chat_cache: Arc::new(RwLock::new(HashMap::new())),
             message_cache: Arc::new(RwLock::new((VecDeque::new(), HashMap::new()))),
@@ -126,22 +266,7 @@ impl TelegramClient {
 
         // Use compile-time environment variables for release builds,
         // fallback to runtime environment variables for local developers
-        let api_id: i32 = if let Some(id) = option_env!("RELEASE_API_ID") {
-            id.parse()
-                .map_err(|_| "RELEASE_API_ID must be a valid integer")?
-        } else {
-            std::env::var("API_ID")
-                .map_err(|_| "API_ID environment variable not found. Please get one from my.telegram.org and set it in your .env file.")?
-                .parse()
-                .map_err(|_| "API_ID must be a valid integer")?
-        };
-
-        let api_hash = if let Some(hash) = option_env!("RELEASE_API_HASH") {
-            hash.to_string()
-        } else {
-            std::env::var("API_HASH")
-                .map_err(|_| "API_HASH environment variable not found. Please get one from my.telegram.org and set it in your .env file.")?
-        };
+        let (api_id, api_hash) = Self::api_credentials()?;
 
         let client = Client::connect(Config {
             session: Session::load_file_or_create(&session_path).map_err(|e| e.to_string())?,
@@ -211,6 +336,109 @@ impl TelegramClient {
                 step: "phone".to_string(),
                 error: Some(e.to_string()),
             }),
+        }
+    }
+
+    fn qr_scan_state(token: tl::types::auth::LoginToken) -> Result<QrAuthState, String> {
+        let url = format!("tg://login?token={}", URL_SAFE_NO_PAD.encode(&token.token));
+        let code = QrCode::new(url.as_bytes()).map_err(|e| e.to_string())?;
+        let svg = code
+            .render::<svg::Color>()
+            .min_dimensions(240, 240)
+            .dark_color(svg::Color("#111318"))
+            .light_color(svg::Color("#ffffff"))
+            .build();
+        Ok(QrAuthState {
+            success: true,
+            step: "scan".to_string(),
+            qr_svg: Some(svg),
+            expires: Some(token.expires),
+            error: None,
+        })
+    }
+
+    async fn finish_qr_login(
+        &self,
+        client: Client,
+        authorization: tl::enums::auth::Authorization,
+        dc_id: i32,
+    ) -> Result<QrAuthState, String> {
+        let auth = match authorization {
+            tl::enums::auth::Authorization::Authorization(auth) => auth,
+            tl::enums::auth::Authorization::SignUpRequired(_) => {
+                return Err("This account must be created in the official Telegram app first".into())
+            }
+        };
+        let is_bot = matches!(&auth.user, tl::enums::User::User(user) if user.bot);
+        client.session().set_user(auth.user.id(), dc_id, is_bot);
+        *self.client.write().await = Some(client);
+        self.save_session().await?;
+        Ok(QrAuthState {
+            success: true,
+            step: "ready".to_string(),
+            qr_svg: None,
+            expires: None,
+            error: None,
+        })
+    }
+
+    pub async fn start_qr_login(&self) -> Result<QrAuthState, String> {
+        let client_guard = self.client.read().await;
+        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let (api_id, api_hash) = Self::api_credentials()?;
+        let result = client
+            .invoke(&tl::functions::auth::ExportLoginToken {
+                api_id,
+                api_hash,
+                except_ids: Vec::new(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        drop(client_guard);
+        match result {
+            tl::enums::auth::LoginToken::Token(token) => Self::qr_scan_state(token),
+            tl::enums::auth::LoginToken::Success(success) => {
+                let client = self.client.read().await.as_ref().cloned().ok_or("Client not initialized")?;
+                let dc_id = *self.qr_dc_id.read().await;
+                self.finish_qr_login(client, success.authorization, dc_id).await
+            }
+            tl::enums::auth::LoginToken::MigrateTo(migrate) => {
+                self.import_qr_token(migrate.dc_id, migrate.token).await
+            }
+        }
+    }
+
+    async fn import_qr_token(&self, dc_id: i32, token: Vec<u8>) -> Result<QrAuthState, String> {
+        *self.qr_dc_id.write().await = dc_id;
+        let path = self.session_path.read().await.clone().ok_or("Session path unavailable")?;
+        let session = Session::load_file_or_create(path).map_err(|e| e.to_string())?;
+        // Grammers 0.7 selects the connection DC from the stored user.
+        // A temporary user entry lets us connect to Telegram's requested DC.
+        session.set_user(0, dc_id, false);
+        let (api_id, api_hash) = Self::api_credentials()?;
+        let client = Client::connect(Config {
+            session,
+            api_id,
+            api_hash,
+            params: InitParams::default(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let result = client
+            .invoke(&tl::functions::auth::ImportLoginToken { token })
+            .await
+            .map_err(|e| e.to_string())?;
+        match result {
+            tl::enums::auth::LoginToken::Token(token) => {
+                *self.client.write().await = Some(client);
+                Self::qr_scan_state(token)
+            }
+            tl::enums::auth::LoginToken::Success(success) => {
+                self.finish_qr_login(client, success.authorization, dc_id).await
+            }
+            tl::enums::auth::LoginToken::MigrateTo(_) => {
+                Err("Telegram requested an unexpected second data-center migration".into())
+            }
         }
     }
 

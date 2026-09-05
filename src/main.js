@@ -245,14 +245,23 @@ function buildDownloadUrl(messageId, sourceId = null, fileName = null) {
     return buildBackendUrl(`/download/${messageId}`, params);
 }
 
-function downloadFile(messageId, fileName, sourceId = null) {
-    const url = buildDownloadUrl(messageId, sourceId, fileName);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = fileName || `video_${messageId}.mp4`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+async function downloadFile(messageId, fileName, sourceId = null) {
+    const button = document.querySelector(`[data-message-id="${messageId}"] [data-download]`);
+    if (button) button.disabled = true;
+    try {
+        const item = await invoke('download_offline', {
+            messageId,
+            sourceId: sourceId && sourceId !== 'me' ? sourceId : null,
+            fileName: fileName || `video_${messageId}.mp4`
+        });
+        offlineFiles.set(`${item.source_id}:${item.message_id}`, item);
+        await refreshStorageAnalytics();
+        console.log('Saved for offline viewing:', item.local_path);
+    } catch (error) {
+        showError(`Download failed: ${error}`);
+    } finally {
+        if (button) button.disabled = false;
+    }
 }
 
 let hasMoreFiles = true;
@@ -260,6 +269,8 @@ let currentSort = 'date-desc';
 let currentMessageId = null;
 let currentStreamUrl = null;
 let currentPlayerFile = null;
+const offlineFiles = new Map();
+let liveSyncTimer = null;
 
 // Watch Progress State
 let watchProgress = { version: 1, items: {} };
@@ -285,6 +296,7 @@ const elements = {
     logoutBtn: document.getElementById('logout-btn'),
 
     // Auth steps
+    qrStep: document.getElementById('qr-step'),
     phoneStep: document.getElementById('phone-step'),
     codeStep: document.getElementById('code-step'),
     passwordStep: document.getElementById('password-step'),
@@ -294,6 +306,8 @@ const elements = {
     codeInput: document.getElementById('code-input'),
     passwordInput: document.getElementById('password-input'),
     passwordHint: document.getElementById('password-hint'),
+    qrCode: document.getElementById('qr-code'),
+    qrStatus: document.getElementById('qr-status'),
 
     // Auth UI
     authTitle: document.getElementById('auth-title'),
@@ -303,6 +317,8 @@ const elements = {
 
     // Buttons
     phoneBtn: document.getElementById('phone-btn'),
+    useQrBtn: document.getElementById('use-qr-btn'),
+    usePhoneBtn: document.getElementById('use-phone-btn'),
     codeBtn: document.getElementById('code-btn'),
     passwordBtn: document.getElementById('password-btn'),
 
@@ -404,7 +420,7 @@ const elements = {
 // ===========================================
 
 // Stream URL remains HTTP for video players
-const { invoke } = window.__TAURI__.core;
+const { invoke, convertFileSrc } = window.__TAURI__.core;
 
 // ===========================================
 // OPTIMIZATION UTILITIES
@@ -1989,12 +2005,106 @@ function closeDetailModal() {
 // AUTH FLOW
 // ===========================================
 
+let qrLoginTimer = null;
+let qrLoginGeneration = 0;
+
+function stopQrLogin() {
+    qrLoginGeneration++;
+    if (qrLoginTimer) {
+        clearTimeout(qrLoginTimer);
+        qrLoginTimer = null;
+    }
+}
+
+async function refreshOfflineFiles() {
+    const items = await invoke('list_offline_files');
+    offlineFiles.clear();
+    items.forEach(item => offlineFiles.set(`${item.source_id}:${item.message_id}`, item));
+    return items;
+}
+
+async function refreshStorageAnalytics() {
+    let items = [];
+    try { items = await refreshOfflineFiles(); } catch (error) { console.warn('Offline index unavailable:', error); }
+    const libraryBytes = mediaFiles.reduce((sum, file) => sum + Number(file.file_size || 0), 0);
+    const offlineBytes = items.reduce((sum, file) => sum + Number(file.file_size || 0), 0);
+    const set = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = value; };
+    set('analytics-files', mediaFiles.length.toLocaleString());
+    set('analytics-library-size', formatBytes(libraryBytes));
+    set('analytics-offline-files', items.length.toLocaleString());
+    set('analytics-offline-size', formatBytes(offlineBytes));
+}
+
+function exportSourcePack() {
+    const pack = {
+        format: 'mirai-source-pack',
+        version: 1,
+        exported_at: new Date().toISOString(),
+        sources: sourcesConfig.sources.filter(source => source.id !== 'me').map(({ id, source_type, name }) => ({
+            id, source_type, name
+        }))
+    };
+    const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'mirai-sources.mirai-sources.json';
+    link.click();
+    URL.revokeObjectURL(link.href);
+}
+
+async function importSourcePack(file) {
+    const pack = JSON.parse(await file.text());
+    if (pack?.format !== 'mirai-source-pack' || !Array.isArray(pack.sources)) {
+        throw new Error('This is not a valid Mirai source pack');
+    }
+    let added = 0;
+    for (const source of pack.sources) {
+        if (!source.id || !source.name || sourcesConfig.sources.some(item => item.id === source.id)) continue;
+        try {
+            // A successful lookup proves the recipient's Telegram account can resolve the source.
+            await invoke('list_media_from_source', { sourceId: String(source.id), offsetId: 0, limit: 1 });
+            sourcesConfig.sources.push({ id: String(source.id), source_type: source.source_type || 'channel', name: source.name, is_default: false });
+            added++;
+        } catch (error) {
+            console.warn(`Skipped inaccessible shared source ${source.name}:`, error);
+        }
+    }
+    await saveSources();
+    updateSourceDropdown();
+    await loadAllMedia();
+    return added;
+}
+
+function startLiveLibrarySync() {
+    if (liveSyncTimer) clearInterval(liveSyncTimer);
+    liveSyncTimer = setInterval(async () => {
+        if (document.hidden || isLoading || !sourcesConfig.sources?.length) return;
+        const updates = await Promise.allSettled(sourcesConfig.sources.map(async source => {
+            const files = await fetchSourcePage(source.id, 0, PAGE_SIZE);
+            files.forEach(file => file.sourceId = source.id);
+            return files;
+        }));
+        const fresh = updates.filter(result => result.status === 'fulfilled').flatMap(result => result.value);
+        const before = mediaFiles.length;
+        scheduleGridUpdate(fresh);
+        if (mediaFiles.length > before) renderHeroBanner();
+    }, 20000);
+}
+
 function showAuthStep(step) {
+    if (step !== 'qr') stopQrLogin();
+    elements.qrStep.style.display = 'none';
     elements.phoneStep.style.display = 'none';
     elements.codeStep.style.display = 'none';
     elements.passwordStep.style.display = 'none';
 
     switch (step) {
+        case 'qr':
+            elements.qrStep.style.display = 'block';
+            elements.authTitle.textContent = 'Scan with Telegram';
+            elements.authSubtitle.textContent = 'Approve this device from your phone';
+            updateStatus('connecting', 'Waiting for QR scan...');
+            break;
         case 'phone':
             elements.phoneStep.style.display = 'block';
             elements.authTitle.textContent = 'Enter Phone Number';
@@ -2012,6 +2122,44 @@ function showAuthStep(step) {
             elements.authSubtitle.textContent = 'Enter your two-factor authentication password';
             break;
     }
+}
+
+async function beginQrLogin() {
+    stopQrLogin();
+    const generation = qrLoginGeneration;
+    showAuthStep('qr');
+    elements.qrCode.innerHTML = '';
+    elements.qrStatus.textContent = 'Creating a secure QR code...';
+    setLoading(true);
+
+    const poll = async () => {
+        if (generation !== qrLoginGeneration) return;
+        try {
+            const result = await invoke('start_qr_login');
+            if (generation !== qrLoginGeneration) return;
+            setLoading(false);
+            if (result.success && result.step === 'ready') {
+                stopQrLogin();
+                await onAuthReady();
+                return;
+            }
+            if (!result.success) {
+                showError(result.error || 'Could not start QR login');
+                elements.qrStatus.textContent = 'QR login failed. Try again or use your phone number.';
+                return;
+            }
+            if (result.qr_svg) {
+                elements.qrCode.innerHTML = result.qr_svg;
+                elements.qrStatus.textContent = 'Waiting for you to scan and approve...';
+            }
+            qrLoginTimer = setTimeout(poll, 2000);
+        } catch (error) {
+            setLoading(false);
+            showError(error || 'Connection error');
+            elements.qrStatus.textContent = 'Could not connect. Try again or use your phone number.';
+        }
+    };
+    await poll();
 }
 
 async function submitPhoneNumber() {
@@ -2096,7 +2244,7 @@ async function logout() {
         if (elements.mainScreen) elements.mainScreen.style.display = 'none';
         if (elements.authScreen) elements.authScreen.style.display = 'block';
         if (elements.logoutBtn) elements.logoutBtn.style.display = '';
-        showAuthStep('phone');
+        beginQrLogin();
         updateStatus('offline', 'Disconnected');
     } catch (error) {
         console.error('Logout failed:', error);
@@ -2111,11 +2259,11 @@ async function checkAuthOnStart() {
         if (result.success && result.step === 'ready') {
             onAuthReady();
         } else {
-            showAuthStep('phone');
+            beginQrLogin();
         }
     } catch (e) {
         console.error("Auth check failed", e);
-        showAuthStep('phone');
+        beginQrLogin();
     }
 }
 
@@ -2123,6 +2271,7 @@ async function checkAuthOnStart() {
 // to ensure Tauri bridge and backend are ready
 
 async function onAuthReady() {
+    stopQrLogin();
     updateStatus('online', 'Connected');
     elements.authScreen.style.display = 'none';
 
@@ -2144,6 +2293,8 @@ async function onAuthReady() {
     }
     elements.mainScreen.style.display = 'flex';
 
+    await refreshStorageAnalytics();
+    startLiveLibrarySync();
     loadUserProfile();
 }
 
@@ -2334,13 +2485,17 @@ async function openPlayerScreen(messageId, fileName, sourceIdOverride = null) {
     }
 
     file = file || mediaFiles.find(f => f.message_id === messageId) || { message_id: messageId, file_name: fileName };
-    const streamUrl = buildStreamUrl(messageId, finalSourceId);
+    const offlineKey = `${finalSourceId || 'me'}:${messageId}`;
+    const offlineItem = offlineFiles.get(offlineKey);
+    const streamUrl = offlineItem?.local_path || buildStreamUrl(messageId, finalSourceId);
     currentStreamUrl = streamUrl;
-    currentPlayerFile = { messageId, fileName, sourceId: finalSourceId, streamUrl, file };
+    currentPlayerFile = { messageId, fileName, sourceId: finalSourceId, streamUrl, file, isOffline: Boolean(offlineItem) };
 
     console.log('[Player] Final stream URL:', streamUrl);
 
-    const decision = getPlaybackDecision(fileName, file?.mime_type);
+    const decision = offlineItem
+        ? { inApp: false, reason: 'Playing the downloaded copy with the local media engine.' }
+        : getPlaybackDecision(fileName, file?.mime_type);
     if (decision.inApp) {
         await playInApp(currentPlayerFile);
     } else {
@@ -4727,6 +4882,8 @@ function attachSeriesCardListeners(seriesMap) {
 function setupEventListeners() {
     // Auth buttons
     elements.phoneBtn.addEventListener('click', submitPhoneNumber);
+    elements.useQrBtn.addEventListener('click', beginQrLogin);
+    elements.usePhoneBtn.addEventListener('click', () => showAuthStep('phone'));
     elements.codeBtn.addEventListener('click', submitAuthCode);
     elements.passwordBtn.addEventListener('click', submitPassword);
     elements.logoutBtn.addEventListener('click', logout);
@@ -4810,6 +4967,22 @@ function setupEventListeners() {
     elements.playerErrorExternalBtn?.addEventListener('click', () => openCurrentInExternalPlayer('In-app fallback selected.'));
     elements.playerRetryBtn?.addEventListener('click', () => {
         if (currentPlayerFile) playInApp(currentPlayerFile);
+    });
+    document.getElementById('refresh-analytics-btn')?.addEventListener('click', refreshStorageAnalytics);
+    document.getElementById('export-sources-btn')?.addEventListener('click', exportSourcePack);
+    const importInput = document.getElementById('import-sources-input');
+    document.getElementById('import-sources-btn')?.addEventListener('click', () => importInput?.click());
+    importInput?.addEventListener('change', async () => {
+        const file = importInput.files?.[0];
+        if (!file) return;
+        try {
+            const added = await importSourcePack(file);
+            if (!added) showError('No new accessible sources were found in this pack');
+        } catch (error) {
+            showError(error.message || String(error));
+        } finally {
+            importInput.value = '';
+        }
     });
 
     // Initialize the in-app player controller

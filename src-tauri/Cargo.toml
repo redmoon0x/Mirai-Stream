@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Async runtime (minimal feature set for Tauri + Axum)
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "fs", "io-util"] }
 
 # Telegram (Grammers)
 grammers-client = "0.7.0"
@@ -43,6 +43,8 @@ tracing-subscriber = "0.3"
 
 # Utils
 rand = "0.8"
+base64 = "0.22"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 # Async streaming
 async-stream = "0.3"

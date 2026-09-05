@@ -557,6 +557,74 @@ input::placeholder {
   margin-top: var(--space-md);
 }
 
+.qr-code {
+  width: 260px;
+  height: 260px;
+  max-width: 100%;
+  margin: 0 auto var(--space-lg);
+  padding: 10px;
+  overflow: hidden;
+  background: #fff;
+  border-radius: var(--radius-lg);
+}
+
+.qr-code svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.qr-instructions {
+  margin: 0 0 var(--space-md);
+  padding-left: 24px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.qr-status {
+  margin: 0;
+  color: var(--text-tertiary);
+  text-align: center;
+  font-size: 12px;
+}
+
+.auth-step .btn-secondary.btn-auth {
+  margin-top: var(--space-md);
+  color: var(--text-primary);
+  background: transparent;
+  border: 1px solid var(--border);
+}
+
+.storage-analytics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-sm);
+  margin-bottom: var(--space-md);
+}
+
+.storage-analytics > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: var(--space-md);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.storage-analytics strong { font-size: 18px; }
+.storage-analytics span, .settings-help { color: var(--text-secondary); font-size: 12px; }
+.settings-actions { display: flex; gap: var(--space-sm); flex-wrap: wrap; }
+.settings-action-btn {
+  padding: 10px 14px;
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
 .error-message {
   margin-top: var(--space-md);
   padding: var(--space-sm) var(--space-md);

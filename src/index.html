@@ -40,16 +40,29 @@
 
           <div class="auth-divider"></div>
 
-          <h2 id="auth-title">Connect to Telegram</h2>
-          <p id="auth-subtitle">Enter your phone number to get started</p>
+          <h2 id="auth-title">Scan with Telegram</h2>
+          <p id="auth-subtitle">Approve this device from your phone</p>
+
+          <!-- QR Step -->
+          <div id="qr-step" class="auth-step">
+            <div id="qr-code" class="qr-code" role="img" aria-label="Telegram login QR code"></div>
+            <ol class="qr-instructions">
+              <li>Open Telegram on your phone</li>
+              <li>Go to Settings &gt; Devices</li>
+              <li>Tap Link Desktop Device and scan</li>
+            </ol>
+            <p id="qr-status" class="qr-status">Waiting for scan...</p>
+            <button id="use-phone-btn" class="btn btn-secondary btn-auth" type="button">Use phone number instead</button>
+          </div>
 
           <!-- Phone Step -->
-          <div id="phone-step" class="auth-step">
+          <div id="phone-step" class="auth-step" style="display: none;">
             <div class="form-group">
               <label for="phone-input">Phone Number</label>
               <input type="tel" id="phone-input" placeholder="+1 234 567 8900" autocomplete="off">
             </div>
             <button id="phone-btn" class="btn btn-primary btn-auth">Send Code</button>
+            <button id="use-qr-btn" class="btn btn-secondary btn-auth" type="button">Log in with QR code</button>
           </div>
 
           <!-- Code Step -->
@@ -376,6 +389,28 @@
                   <input type="checkbox" id="theme-toggle-checkbox">
                   <span class="toggle-slider"></span>
                 </label>
+              </div>
+            </div>
+
+            <!-- Account Section -->
+            <div class="settings-section">
+              <h2 class="settings-section__title">Library &amp; Storage</h2>
+              <div id="storage-analytics" class="storage-analytics">
+                <div><strong id="analytics-files">0</strong><span>Library files</span></div>
+                <div><strong id="analytics-library-size">0 B</strong><span>Telegram library</span></div>
+                <div><strong id="analytics-offline-files">0</strong><span>Offline files</span></div>
+                <div><strong id="analytics-offline-size">0 B</strong><span>Offline storage</span></div>
+              </div>
+              <button id="refresh-analytics-btn" class="settings-action-btn">Refresh analytics</button>
+            </div>
+
+            <div class="settings-section">
+              <h2 class="settings-section__title">Share Sources</h2>
+              <p class="settings-help">Export a safe source pack without your Telegram session or credentials.</p>
+              <div class="settings-actions">
+                <button id="export-sources-btn" class="settings-action-btn">Export source pack</button>
+                <button id="import-sources-btn" class="settings-action-btn">Import source pack</button>
+                <input id="import-sources-input" type="file" accept=".mirai-sources.json,application/json" hidden>
               </div>
             </div>
 
