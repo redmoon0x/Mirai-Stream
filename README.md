@@ -44,10 +44,10 @@ While other apps eat your RAM for breakfast, Mirai Stream sips it. Built on **Ta
 
 ### 3. 🎨 **A UI That Actually Cares**
 We didn't just dump a list of files. We crafted a **Cinema Experience**.
-*   **Built-in Player**: An in-app HLS.js video player with full playback controls, audio-track switching, and subtitles — no external app required.
+*   **External Player Playback**: One click streams directly to **VLC** or **mpv** with full codec, audio-track, and subtitle support. (HLS.js is used only for in-app trailer previews.)
 *   **Auto-Metadata**: Mirai Stream automatically identifies your movies and shows, pulling posters, plot summaries, and ratings straight from IMDb.
 *   **Immersive Design**: A "Zinc & Emerald" dark theme that looks stunning on OLED displays.
-*   **Resume Anywhere**: Watch progress is saved to your own Telegram Saved Messages, so picking up where you left off works on any device you log in from — no account or server needed.
+*   **Local Resume**: Watch progress is saved locally in `resume.json` on this device so you can pick up where you left off. (Your sources list is stored in Telegram Saved Messages.)
 
 ### 4. 🔒 **Privacy is Absolute**
 Mirai Stream has **NO servers**. We don't see what you watch. We don't track your library.
@@ -69,7 +69,7 @@ Mirai Stream has **NO servers**. We don't see what you watch. We don't track you
 ---
 
 ## 🛠️ Power User Features
-*   **External Player Support**: Love the upscale shaders in **MPV** or **VLC**? One click streams your content directly to them instead of the built-in player.
+*   **External Player Support**: Love the upscale shaders in **mpv** or **VLC**? One click streams your content directly to them over a local HTTP server.
 *   **Download**: Save a file straight to disk instead of streaming it.
 *   **Smart Caching**: Recently-fetched message metadata is cached so scrubbing and re-opening a title is instant.
 *   **Resume Playback**: Pick up exactly where you left off, every time.

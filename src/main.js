@@ -8,7 +8,7 @@
 // CONFIGURATION
 // ===========================================
 
-const BACKEND_URL = 'http://127.0.0.1:8765';
+let backendUrl = '';
 
 // ===========================================
 // STATE
@@ -154,7 +154,10 @@ setInterval(cleanExpiredCache, 10 * 60 * 1000);
  * Build stream URL with quality parameter
  */
 function buildBackendUrl(path, params = {}) {
-    const url = new URL(path, BACKEND_URL);
+    if (!backendUrl) {
+        throw new Error('Local backend URL is not initialized');
+    }
+    const url = new URL(path, backendUrl);
 
     if (backendToken) {
         url.searchParams.set('token', backendToken);
@@ -246,8 +249,16 @@ function fileResume(file) {
 
 function resumeProgressHTML(file) {
     const entry = fileResume(file);
-    if (!entry || !entry.file_size) return '';
-    const pct = Math.max(2, Math.min(100, (entry.position_bytes / entry.file_size) * 100));
+    if (!entry) return '';
+    let pct;
+    if (entry.position_secs > 0 && entry.duration > 0) {
+        pct = (entry.position_secs / entry.duration) * 100;
+    } else if (entry.file_size > 0) {
+        pct = (entry.position_bytes / entry.file_size) * 100;
+    } else {
+        return '';
+    }
+    pct = Math.max(2, Math.min(100, pct));
     return `<div class="movie-card__progress"><span style="width:${pct.toFixed(1)}%"></span></div>`;
 }
 
@@ -2469,14 +2480,14 @@ async function openPlayerScreen(messageId, fileName, sourceIdOverride = null, st
     const sourceId = resolveSourceId(messageId, sourceIdOverride);
     currentStreamUrl = buildStreamUrl(messageId, sourceId === 'me' ? null : sourceId);
 
-    await openCurrentInExternalPlayer('', startSeconds);
+    await openCurrentInExternalPlayer('', startSeconds, messageId, sourceId);
 }
 
 /**
  * Playback is always external (VLC). There is no in-app player: the embedded
  * one was unreachable, since openPlayerScreen returned before ever calling it.
  */
-async function openCurrentInExternalPlayer(reason = '', startSeconds = 0) {
+async function openCurrentInExternalPlayer(reason = '', startSeconds = 0, messageId = currentMessageId, sourceId = null) {
     if (!currentStreamUrl) return;
 
     try {
@@ -2484,7 +2495,9 @@ async function openCurrentInExternalPlayer(reason = '', startSeconds = 0) {
         await invoke('open_in_player', {
             player: 'vlc',
             url: currentStreamUrl,
-            startSeconds: startSeconds > 0 ? Math.floor(startSeconds) : null
+            startSeconds: startSeconds > 0 ? Math.floor(startSeconds) : null,
+            messageId,
+            sourceId: sourceId && sourceId !== 'me' ? sourceId : null,
         });
         console.log('[Player] VLC launched successfully');
     } catch (e) {
@@ -3743,15 +3756,8 @@ async function init() {
     installPosterFallbacks();
     startDownloadProgressTracking();
 
-    try {
-        backendToken = await invoke('get_backend_token');
-    } catch (error) {
-        console.error('Failed to get backend token:', error);
-        showError('Backend security token unavailable');
-        return;
-    }
-
-    // Wait for Telegram client to be initialized
+    // Wait for Telegram client to be initialized before requesting the local
+    // server's dynamically assigned port (the HTTP server binds after init).
     console.log('Waiting for Telegram client to initialize...');
     try {
         const clientReady = await invoke('wait_for_client_ready');
@@ -3762,6 +3768,16 @@ async function init() {
         }
     } catch (error) {
         console.error('Error waiting for client:', error);
+    }
+
+    try {
+        const info = await invoke('get_backend_info');
+        backendUrl = `http://127.0.0.1:${info.port}`;
+        backendToken = info.token;
+    } catch (error) {
+        console.error('Failed to get backend info:', error);
+        showError('Local streaming backend unavailable');
+        return;
     }
 
     // Trigger auth check

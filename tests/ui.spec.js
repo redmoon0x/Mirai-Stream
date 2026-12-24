@@ -7,6 +7,8 @@ const films = [
   ['Perfect Days', 2023], ['The Grand Budapest Hotel', 2014],
 ];
 
+const MOCK_BACKEND_PORT = 41234;
+
 async function boot(page, { authenticated = true, empty = false, missingArtwork = false } = {}) {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -17,8 +19,8 @@ async function boot(page, { authenticated = true, empty = false, missingArtwork 
       title: found?.[0] || title,
       year: found?.[1] || 2024,
       plot: 'A journey beyond the familiar, where the choices we make change everything that comes after.',
-      poster_url: missingArtwork ? 'http://127.0.0.1:8765/missing-art' : `http://127.0.0.1:8765/test-art/${encodeURIComponent(title)}`,
-      banner_url: missingArtwork ? null : 'http://127.0.0.1:8765/test-backdrop',
+      poster_url: missingArtwork ? `http://127.0.0.1:${MOCK_BACKEND_PORT}/missing-art` : `http://127.0.0.1:${MOCK_BACKEND_PORT}/test-art/${encodeURIComponent(title)}`,
+      banner_url: missingArtwork ? null : `http://127.0.0.1:${MOCK_BACKEND_PORT}/test-backdrop`,
       genres: ['Drama', 'Science Fiction'], rating: 8.4, directors: ['Denis Villeneuve'],
     } });
   });
@@ -46,7 +48,7 @@ async function boot(page, { authenticated = true, empty = false, missingArtwork 
         invoke: async (command, args) => {
           window.__testCalls.push({ command, args });
           switch (command) {
-            case 'get_backend_token': return 'ui-test';
+            case 'get_backend_info': return { port: 41234, token: 'ui-test' };
             case 'wait_for_client_ready': return true;
             case 'check_auth_state': return { success: true, step: authenticated ? 'ready' : 'qr' };
             case 'start_qr_login':

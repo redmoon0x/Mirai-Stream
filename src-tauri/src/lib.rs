@@ -2,12 +2,15 @@
 //!
 //! Rust Backend Integration
 //! - Handles Telegram Auth & Listing via Tauri Commands
-//! - Handles Streaming via Axum HTTP Server (localhost:8765)
+//! - Handles Streaming via Axum HTTP Server (localhost, OS-assigned port)
 
 use rand::RngCore;
 use tauri::{Manager, State};
+use tracing::{error, info, warn};
 
 mod imdb;
+mod logging;
+mod player;
 mod progress;
 mod server;
 mod telegram;
@@ -18,8 +21,40 @@ use telegram::{
 };
 
 #[derive(Clone)]
-struct BackendAuth {
+struct BackendInfo {
     token: String,
+    port_rx: tokio::sync::watch::Receiver<Option<u16>>,
+}
+
+#[derive(serde::Serialize)]
+struct BackendInfoResponse {
+    port: u16,
+    token: String,
+}
+
+impl BackendInfo {
+    fn current_port(&self) -> Option<u16> {
+        *self.port_rx.borrow()
+    }
+
+    async fn wait_for_port(&self, timeout: std::time::Duration) -> Result<u16, String> {
+        let mut rx = self.port_rx.clone();
+        if let Some(port) = *rx.borrow() {
+            return Ok(port);
+        }
+        tokio::time::timeout(timeout, async move {
+            loop {
+                if let Some(port) = *rx.borrow() {
+                    return Ok(port);
+                }
+                rx.changed()
+                    .await
+                    .map_err(|_| "Local streaming server stopped before binding".to_string())?;
+            }
+        })
+        .await
+        .map_err(|_| "Timed out waiting for local streaming server port".to_string())?
+    }
 }
 
 fn generate_backend_token() -> String {
@@ -157,8 +192,14 @@ async fn search_media(
 }
 
 #[tauri::command]
-async fn get_backend_token(auth: State<'_, BackendAuth>) -> Result<String, String> {
-    Ok(auth.token.clone())
+async fn get_backend_info(info: State<'_, BackendInfo>) -> Result<BackendInfoResponse, String> {
+    let port = info
+        .wait_for_port(std::time::Duration::from_secs(15))
+        .await?;
+    Ok(BackendInfoResponse {
+        port,
+        token: info.token.clone(),
+    })
 }
 
 #[tauri::command]
@@ -172,128 +213,46 @@ async fn open_in_player(
     player: String,
     url: String,
     start_seconds: Option<i64>,
+    message_id: i32,
+    source_id: Option<String>,
+    backend: State<'_, BackendInfo>,
+    resume: State<'_, progress::ResumeStore>,
 ) -> Result<(), String> {
-    validate_stream_url(&url)?;
+    let port = backend
+        .current_port()
+        .ok_or_else(|| "Local streaming server is not ready".to_string())?;
+    validate_stream_url(&url, port)?;
 
-    let result = match player.as_str() {
-        "vlc" => launch_player(
-            &[
-                #[cfg(target_os = "macos")]
-                "open",
-                #[cfg(target_os = "windows")]
-                "vlc",
-                #[cfg(target_os = "windows")]
-                r"C:\Program Files\VideoLAN\VLC\vlc.exe",
-                #[cfg(target_os = "windows")]
-                r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe",
-                #[cfg(target_os = "linux")]
-                "vlc",
-            ],
-            "vlc",
-            &url,
-            start_seconds,
-        ),
-        "mpv" => launch_player(
-            &[
-                #[cfg(target_os = "windows")]
-                "mpv",
-                #[cfg(target_os = "linux")]
-                "mpv",
-                #[cfg(target_os = "macos")]
-                "mpv",
-            ],
-            "mpv",
-            &url,
-            start_seconds,
-        ),
-        _ => return Err("Unknown player".to_string()),
-    };
-
-    match result {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("Failed to open player: {}", e)),
-    }
+    let source = source_id.unwrap_or_else(|| "me".to_string());
+    player::launch_and_track(
+        &player,
+        &url,
+        start_seconds,
+        source,
+        message_id,
+        resume.inner().clone(),
+    )
 }
 
-fn validate_stream_url(url: &str) -> Result<(), String> {
-    const PREFIX: &str = "http://127.0.0.1:8765/stream/";
+fn validate_stream_url(url: &str, port: u16) -> Result<(), String> {
+    let prefix = format!("http://127.0.0.1:{port}/stream/");
 
-    if !url.starts_with(PREFIX) || url.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+    if !url.starts_with(&prefix) || url.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
         return Err("Only local Mirai Stream URLs can be opened".to_string());
     }
 
-    let id = url[PREFIX.len()..]
+    let id = url[prefix.len()..]
         .split(['?', '#'])
         .next()
         .ok_or("Invalid stream URL")?;
 
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid stream URL".to_string());
+    }
+
     id.parse::<i32>()
         .map(|_| ())
         .map_err(|_| "Invalid stream URL".to_string())
-}
-
-fn launch_player(
-    candidates: &[&str],
-    player: &str,
-    url: &str,
-    start_seconds: Option<i64>,
-) -> std::io::Result<std::process::Child> {
-    use std::process::Command;
-
-    #[cfg(target_os = "macos")]
-    let _ = start_seconds;
-
-    let mut last_error = None;
-
-    for candidate in candidates {
-        let mut command = Command::new(candidate);
-
-        #[cfg(target_os = "macos")]
-        if player == "vlc" && *candidate == "open" {
-            command.args(["-a", "VLC", url]);
-        } else {
-            command.arg(url);
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            if player == "vlc" {
-                command.args([
-                    "--network-caching=5000",
-                    "--http-reconnect",
-                    "--no-video-title-show",
-                ]);
-                if let Some(secs) = start_seconds {
-                    command.arg(format!("--start-time={}", secs));
-                }
-            } else if player == "mpv" {
-                if let Some(secs) = start_seconds {
-                    command.arg(format!("--start={}", secs));
-                }
-            }
-            command.arg(url);
-        }
-
-        // VLC writes decoder diagnostics to its parent's console. They are
-        // useful in VLC's own log viewer but make `tauri dev` look frozen and
-        // can eventually block on a full inherited pipe.
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-
-        match command.spawn() {
-            Ok(child) => return Ok(child),
-            Err(e) => last_error = Some(e),
-        }
-    }
-
-    Err(last_error.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "No player candidates configured",
-        )
-    }))
 }
 
 /// Get sources configuration
@@ -350,12 +309,17 @@ async fn search_all_media(
     client.search_all_media(query, limit).await
 }
 
-/// Resume entry with the position pre-computed in seconds, so the UI does not
+/// Resume entry with the effective position in seconds, so the UI does not
 /// have to redo the byte-to-time maths.
 #[derive(serde::Serialize)]
 struct ResumeView {
-    #[serde(flatten)]
-    entry: progress::ResumeEntry,
+    message_id: i32,
+    source_id: String,
+    position_bytes: i64,
+    file_size: i64,
+    duration: Option<i32>,
+    source: progress::ResumeSource,
+    updated_at: i64,
     position_secs: Option<i64>,
 }
 
@@ -363,7 +327,13 @@ impl From<progress::ResumeEntry> for ResumeView {
     fn from(entry: progress::ResumeEntry) -> Self {
         let position_secs = entry.position_secs();
         Self {
-            entry,
+            message_id: entry.message_id,
+            source_id: entry.source_id,
+            position_bytes: entry.position_bytes,
+            file_size: entry.file_size,
+            duration: entry.duration,
+            source: entry.source,
+            updated_at: entry.updated_at,
             position_secs,
         }
     }
@@ -431,7 +401,7 @@ async fn watch_for_new_media(client: TelegramClient, app: tauri::AppHandle) {
                 // The update stream is gone (logout, or a dropped connection).
                 // ponytail: fixed 5s retry; grammers already reconnects underneath,
                 // so this only paces the loop after a hard failure.
-                eprintln!("Update stream error: {}", e);
+                warn!("Update stream error: {}", e);
                 tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
             }
         }
@@ -444,16 +414,16 @@ async fn watch_for_new_media(client: TelegramClient, app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let backend_auth = BackendAuth {
+    let (port_tx, port_rx) = tokio::sync::watch::channel(None);
+    let backend_info = BackendInfo {
         token: generate_backend_token(),
+        port_rx,
     };
-    let server_token = backend_auth.token.clone();
-
-    println!("Starting Mirai Stream (Rust Backend)...");
+    let server_token = backend_info.token.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .manage(backend_auth)
+        .manage(backend_info)
         .setup(move |app| {
             // The session file holds the account's auth key, and offline
             // downloads live beside it. `current_dir()` is not stable for an
@@ -463,6 +433,13 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("mirai-stream"));
+
+            let log_dir = app
+                .path()
+                .app_log_dir()
+                .unwrap_or_else(|_| data_dir.join("logs"));
+            logging::init(&log_dir);
+            info!("Starting Mirai Stream (Rust Backend)...");
 
             let resume = progress::ResumeStore::load(&data_dir);
             let telegram_client = TelegramClient::new(data_dir);
@@ -488,7 +465,7 @@ pub fn run() {
                         Ok(()) => break,
                         Err(e) => {
                             attempt += 1;
-                            eprintln!(
+                            warn!(
                                 "Failed to init Telegram client (attempt {}): {}",
                                 attempt, e
                             );
@@ -498,7 +475,7 @@ pub fn run() {
                         }
                     }
                 }
-                println!("Telegram client initialized successfully");
+                info!("Telegram client initialized successfully");
 
                 // 2. Forward Telegram's own push updates to the UI, so the
                 // library refreshes when a file is posted instead of the UI
@@ -518,16 +495,21 @@ pub fn run() {
                     loop {
                         ticker.tick().await;
                         if let Err(e) = client_session.save_session().await {
-                            eprintln!("Failed to save Telegram session: {}", e);
+                            warn!("Failed to save Telegram session: {}", e);
                         }
                     }
                 });
 
                 // 4. Start Axum Server after client is ready
-                if let Err(e) =
-                    server::start_server(client_server, server_token, resume_for_server).await
+                if let Err(e) = server::start_server(
+                    client_server,
+                    server_token,
+                    resume_for_server,
+                    port_tx,
+                )
+                .await
                 {
-                    eprintln!("Local streaming server failed to start: {}", e);
+                    error!("Local streaming server failed to start: {}", e);
                 }
             });
 
@@ -551,7 +533,7 @@ pub fn run() {
             clear_resume,
             cancel_download,
             list_active_downloads,
-            get_backend_token,
+            get_backend_info,
             logout,
             open_in_player,
             get_sources,
@@ -562,4 +544,28 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mirai Stream");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_stream_url_accepts_matching_port_and_numeric_id() {
+        assert!(validate_stream_url("http://127.0.0.1:41234/stream/12345", 41234).is_ok());
+        assert!(
+            validate_stream_url("http://127.0.0.1:41234/stream/12345?token=abc&source=me", 41234)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_stream_url_rejects_wrong_port_non_numeric_and_controls() {
+        assert!(validate_stream_url("http://127.0.0.1:8765/stream/123", 41234).is_err());
+        assert!(validate_stream_url("http://127.0.0.1:41234/stream/-123", 41234).is_err());
+        assert!(validate_stream_url("http://127.0.0.1:41234/stream/+123", 41234).is_err());
+        assert!(validate_stream_url("http://127.0.0.1:41234/stream/abc", 41234).is_err());
+        assert!(validate_stream_url("http://127.0.0.1:41234/stream/123\r\n", 41234).is_err());
+        assert!(validate_stream_url("http://127.0.0.1:41234/stream/123\0", 41234).is_err());
+    }
 }

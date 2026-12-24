@@ -27,6 +27,7 @@ pub async fn start_server(
     client: TelegramClient,
     auth_token: String,
     resume: ResumeStore,
+    port_tx: tokio::sync::watch::Sender<Option<u16>>,
 ) -> Result<(), String> {
     let state = AppState {
         telegram_client: client,
@@ -67,15 +68,19 @@ pub async fn start_server(
         .layer(cors)
         .with_state(state);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 8765));
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
 
     // A busy port must not take the whole backend down: the app would still
     // report ready while every stream request failed.
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("could not bind {addr}: {e}"))?;
+    let bound_addr = listener
+        .local_addr()
+        .map_err(|e| format!("could not read local address: {e}"))?;
+    let _ = port_tx.send(Some(bound_addr.port()));
 
-    println!("Rust Backend listening on {}", addr);
+    info!("Rust Backend listening on {}", bound_addr);
 
     axum::serve(listener, app).await.map_err(|e| e.to_string())
 }
@@ -511,7 +516,7 @@ async fn get_thumbnail(
         .get_thumbnail(id, query.source)
         .await
         .map_err(|e| {
-            eprintln!("Thumbnail error for {}: {}", id, e);
+            warn!("Thumbnail error for {}: {}", id, e);
             StatusCode::NOT_FOUND
         })?;
 
