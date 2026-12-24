@@ -1,9 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Mirai Stream",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "identifier": "com.miraistream.app",
   "build": {
+    "beforeDevCommand": "npm run serve:dev",
+    "devUrl": "http://localhost:1420",
     "frontendDist": "../src"
   },
   "app": {
@@ -19,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: http://127.0.0.1:* https://image.tmdb.org https://m.media-amazon.com https://i.ytimg.com; media-src 'self' blob: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* blob: data:"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: http://127.0.0.1:* https://*.metahub.space https://image.tmdb.org https://m.media-amazon.com https://i.ytimg.com; media-src 'self' blob: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* blob: data:"
     }
   },
   "bundle": {

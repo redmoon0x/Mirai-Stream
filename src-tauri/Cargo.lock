@@ -2394,12 +2394,13 @@ dependencies = [
 
 [[package]]
 name = "mirai-stream"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-stream",
  "axum",
  "base64 0.22.1",
  "grammers-client",
+ "grammers-mtsender",
  "grammers-session",
  "grammers-tl-types",
  "qrcode",

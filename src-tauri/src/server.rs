@@ -1,4 +1,5 @@
 use crate::imdb;
+use crate::progress::ResumeStore;
 use crate::telegram::TelegramClient;
 use async_stream::stream;
 use axum::{
@@ -12,19 +13,25 @@ use axum::{
 
 use std::net::SocketAddr;
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tracing::info;
+use tracing::{info, warn};
 
 // Shared state
 #[derive(Clone)]
 pub struct AppState {
     pub telegram_client: TelegramClient,
     pub auth_token: String,
+    pub resume: ResumeStore,
 }
 
-pub async fn start_server(client: TelegramClient, auth_token: String) {
+pub async fn start_server(
+    client: TelegramClient,
+    auth_token: String,
+    resume: ResumeStore,
+) -> Result<(), String> {
     let state = AppState {
         telegram_client: client,
         auth_token,
+        resume,
     };
 
     let cors = CorsLayer::new()
@@ -46,25 +53,31 @@ pub async fn start_server(client: TelegramClient, auth_token: String) {
         .allow_methods(tower_http::cors::Any)
         .allow_headers(tower_http::cors::Any);
 
-    // Routes that benefit from gzip compression (non-streaming)
+    // Routes that benefit from gzip compression (text payloads only; JPEG
+    // thumbnails are already compressed, so gzipping them wastes CPU).
     let compressed_routes = Router::new()
         .route("/health", get(health_check))
-        .route("/thumb/:id", get(get_thumbnail))
         .route("/movie/:query", get(get_movie_details))
         .layer(tower_http::compression::CompressionLayer::new());
 
     let app = Router::new()
         .route("/stream/:id", get(stream_video))
-        .route("/download/:id", get(download_video))
+        .route("/thumb/:id", get(get_thumbnail))
         .merge(compressed_routes)
         .layer(cors)
         .with_state(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 8765));
+
+    // A busy port must not take the whole backend down: the app would still
+    // report ready while every stream request failed.
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("could not bind {addr}: {e}"))?;
+
     println!("Rust Backend listening on {}", addr);
 
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, app).await.map_err(|e| e.to_string())
 }
 
 async fn health_check() -> impl IntoResponse {
@@ -152,15 +165,6 @@ pub struct TokenQuery {
     token: Option<String>,
 }
 
-/// Sanitize a filename for use in Content-Disposition header
-fn safe_filename(value: &str) -> String {
-    value
-        .replace('"', "")
-        .replace('\n', "")
-        .replace('\r', "")
-        .replace('\\', "")
-}
-
 fn require_token(provided: Option<&str>, expected: &str) -> Result<(), StatusCode> {
     match provided {
         Some(token) if token == expected => Ok(()),
@@ -196,6 +200,45 @@ fn content_type_for_media<'a>(mime_type: &'a str, filename: Option<&str>) -> &'a
     }
 }
 
+/// Fetch one chunk, retrying recoverable Telegram failures.
+///
+/// Giving up after a handful of failures used to tear down the HTTP response
+/// mid-body, which the player shows as a stop. A dropped MTProto connection, a
+/// flood wait, or an expired file reference are all recoverable by asking for
+/// the same offset again, so retry with capped backoff instead.
+async fn fetch_chunk_resilient(
+    client: TelegramClient,
+    source: Option<String>,
+    id: i32,
+    offset: i64,
+    limit: i32,
+) -> (i64, i64, Result<Vec<u8>, String>) {
+    const MAX_ATTEMPTS: u32 = 8;
+
+    let mut attempt: u32 = 0;
+    loop {
+        match client
+            .stream_file_chunk(id, source.clone(), offset, limit)
+            .await
+        {
+            Ok(data) => return (offset, limit as i64, Ok(data)),
+            Err(e) => {
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS {
+                    return (offset, limit as i64, Err(e));
+                }
+                let backoff =
+                    std::time::Duration::from_millis((250u64 << attempt.min(4)).min(4_000));
+                warn!(
+                    "Chunk at offset {} for id {} failed (attempt {}/{}), retrying in {:?}: {}",
+                    offset, id, attempt, MAX_ATTEMPTS, backoff, e
+                );
+                tokio::time::sleep(backoff).await;
+            }
+        }
+    }
+}
+
 /// TRUE STREAMING: Continuously stream video from Telegram to client
 ///
 /// This implementation:
@@ -208,11 +251,12 @@ async fn stream_video(
     Query(query): Query<StreamQuery>,
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: axum::http::Method,
 ) -> Result<Response, StatusCode> {
     require_token(query.token.as_deref(), &state.auth_token)?;
 
     // 1. Get file info first
-    let (file_size, mime_type) = state
+    let (file_size, mime_type, duration) = state
         .telegram_client
         .get_file_info(id, query.source.clone())
         .await
@@ -222,6 +266,9 @@ async fn stream_video(
     let range_header = headers.get(header::RANGE).and_then(|h| h.to_str().ok());
     let (start, end) = parse_range(range_header, file_size)?;
     let content_length = end - start + 1;
+    // `get()` also serves HEAD. Answer it from the headers alone instead of
+    // starting a prefetch pipeline that nobody will read.
+    let is_head = method == axum::http::Method::HEAD;
 
     info!(
         "Stream request: id={}, range={}-{}/{}, size={}",
@@ -231,9 +278,17 @@ async fn stream_video(
     // 3. Clone what we need for the async stream
     let telegram_client = state.telegram_client.clone();
 
-    // Telegram chunk size - 512KB max allowed by grammers library
+    // Telegram's hard limit for a single upload.getFile request.
     const CHUNK_SIZE: i64 = 524288; // 512KB chunks
-    const PREFETCH_BUFFER: usize = 8; // Prefetch 8 chunks ahead (4MB buffer)
+
+    // ~8MB of read-ahead: enough to ride out a slow chunk without the player
+    // stalling, while keeping per-stream memory bounded.
+    const PREFETCH_BUFFER: usize = 16;
+
+    // Telegram charges one round-trip per 512KB request and does not pipeline
+    // them, so a single in-flight chunk caps throughput at CHUNK_SIZE per RTT —
+    // below the bitrate of a 1080p file on a distant DC. Overlap the requests.
+    const CONCURRENT_FETCHES: usize = 4;
 
     // 4. Create a channel for prefetched chunks
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(PREFETCH_BUFFER);
@@ -245,62 +300,127 @@ async fn stream_video(
     let prefetch_end = end + 1;
 
     tokio::spawn(async move {
-        let mut current_offset = prefetch_start;
-        let mut consecutive_failures: u32 = 0;
-        const MAX_FAILURES: u32 = 5;
+        if is_head {
+            return;
+        }
 
-        while current_offset < prefetch_end {
-            let remaining = prefetch_end - current_offset;
-            // Finish an unaligned Telegram block first. All subsequent reads
-            // then start on a 512 KiB boundary and need exactly one MTProto
-            // request instead of downloading and discarding overlapping data.
-            let offset_in_chunk = current_offset % CHUNK_SIZE;
-            let bytes_to_boundary = if offset_in_chunk == 0 {
-                CHUNK_SIZE
-            } else {
-                CHUNK_SIZE - offset_in_chunk
-            };
-            let chunk_limit = remaining.min(bytes_to_boundary).min(CHUNK_SIZE) as i32;
+        let mut next_schedule = prefetch_start;
+        let mut next_send = prefetch_start;
+        // Chunks that finished early, held until the player needs those bytes.
+        let mut ready: std::collections::BTreeMap<i64, (i64, Vec<u8>)> =
+            std::collections::BTreeMap::new();
+        let mut inflight: tokio::task::JoinSet<(i64, i64, Result<Vec<u8>, String>)> =
+            tokio::task::JoinSet::new();
 
-            match prefetch_client
-                .stream_file_chunk(id, prefetch_source.clone(), current_offset, chunk_limit)
-                .await
-            {
-                Ok(data) => {
-                    let bytes_len = data.len() as i64;
-                    if bytes_len == 0 {
-                        break;
-                    }
-                    consecutive_failures = 0;
-                    current_offset += bytes_len;
+        'stream: loop {
+            // Keep the window full. Each request starts on a Telegram block
+            // boundary, so no two requests ask for overlapping data.
+            while inflight.len() < CONCURRENT_FETCHES && next_schedule < prefetch_end {
+                let remaining = prefetch_end - next_schedule;
+                // Finish an unaligned block first; every later request then
+                // starts on a 512 KiB boundary and needs exactly one MTProto
+                // request instead of downloading and discarding overlapping data.
+                let offset_in_chunk = next_schedule % CHUNK_SIZE;
+                let bytes_to_boundary = if offset_in_chunk == 0 {
+                    CHUNK_SIZE
+                } else {
+                    CHUNK_SIZE - offset_in_chunk
+                };
+                let chunk_limit = remaining.min(bytes_to_boundary).min(CHUNK_SIZE);
 
-                    // Send to buffer - if receiver is dropped, stop prefetching
-                    if tx.send(Ok(data)).await.is_err() {
-                        break;
-                    }
+                let client = prefetch_client.clone();
+                let source = prefetch_source.clone();
+                let offset = next_schedule;
+                next_schedule += chunk_limit;
+
+                inflight.spawn(async move {
+                    fetch_chunk_resilient(client, source, id, offset, chunk_limit as i32).await
+                });
+            }
+
+            if inflight.is_empty() {
+                break;
+            }
+
+            // Requests complete out of order; buffer them and emit only the
+            // bytes the player needs next, in sequence.
+            match inflight.join_next().await {
+                None => break,
+                Some(Ok((offset, scheduled_len, Ok(data)))) => {
+                    ready.insert(offset, (scheduled_len, data));
                 }
-                Err(e) => {
-                    consecutive_failures += 1;
-                    if consecutive_failures >= MAX_FAILURES {
-                        let _ = tx.send(Err(e)).await;
-                        break;
-                    }
-                    // Brief retry delay
-                    tokio::time::sleep(tokio::time::Duration::from_millis(
-                        50 * consecutive_failures as u64,
-                    ))
-                    .await;
+                Some(Ok((offset, _, Err(e)))) => {
+                    warn!(
+                        "Chunk at offset {} for id {} failed permanently: {}",
+                        offset, id, e
+                    );
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+                Some(Err(join_error)) => {
+                    // A panicked chunk task is most likely grammers' own
+                    // `CdnRedirect` panic: it is built with cdn_supported off
+                    // and panics rather than returning the redirect.
+                    let reason = if join_error.is_panic() {
+                        format!("chunk task panicked (CDN redirect?): {}", join_error)
+                    } else {
+                        format!("chunk task aborted: {}", join_error)
+                    };
+                    warn!("Stream {} aborted: {}", id, reason);
+                    let _ = tx.send(Err(reason)).await;
+                    break;
+                }
+            }
+
+            while let Some((scheduled_len, data)) = ready.remove(&next_send) {
+                let actual_len = data.len() as i64;
+                next_send += actual_len;
+                let short = actual_len < scheduled_len;
+
+                // A closed receiver means the client went away; stop prefetching.
+                if tx.send(Ok(data)).await.is_err() {
+                    break 'stream;
+                }
+
+                // Telegram returned less than the block: end of file, or the
+                // file shrank. Whatever was already emitted is correct, so end
+                // the response cleanly rather than waiting for bytes that will
+                // never arrive.
+                if short {
+                    info!("Stream ended early at offset {}", next_send);
+                    break 'stream;
                 }
             }
         }
     });
 
-    // 6. Create stream that reads from the prefetch buffer
+    // 6. Create stream that reads from the prefetch buffer. This is also the
+    // only place that knows how far the player has actually read, so it feeds
+    // the resume position.
+    let resume = state.resume.clone();
+    let resume_source = query.source.clone().unwrap_or_else(|| "me".to_string());
+
     let byte_stream = stream! {
+        // Bytes handed to the player since the last recorded position. 4 MB is
+        // roughly 8-30 s of video, so recording stays cheap.
+        let mut served: i64 = 0;
+        let mut since_record: i64 = 0;
+        const RECORD_EVERY: i64 = 4 * 1024 * 1024;
+
         while let Some(result) = rx.recv().await {
             match result {
                 Ok(data) => {
+                    let len = data.len() as i64;
+                    served += len;
                     yield Ok::<_, std::io::Error>(data);
+
+                    since_record += len;
+                    if since_record >= RECORD_EVERY {
+                        since_record = 0;
+                        resume
+                            .record(&resume_source, id, start + served, file_size, duration)
+                            .await;
+                    }
                 }
                 Err(e) => {
                     yield Err(std::io::Error::new(std::io::ErrorKind::Other, e));
@@ -308,11 +428,20 @@ async fn stream_video(
                 }
             }
         }
+
+        // Final position, so closing the player resumes where it stopped.
+        resume
+            .record(&resume_source, id, start + served, file_size, duration)
+            .await;
         info!("Stream complete for id={}", id);
     };
 
-    // 5. Convert stream to axum Body
-    let body = Body::from_stream(byte_stream);
+    // 5. Convert stream to axum Body. A HEAD response carries the headers only.
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from_stream(byte_stream)
+    };
 
     // 6. Determine if this is a partial content response
     let is_range_request = range_header.is_some();
@@ -341,95 +470,6 @@ async fn stream_video(
     }
 
     Ok(response.body(body).unwrap())
-}
-
-/// Download a video file by streaming the full Telegram file to the browser.
-/// Uses the same prefetch-buffered approach as stream_video for max throughput.
-/// Sets Content-Disposition so the browser saves it instead of playing inline.
-async fn download_video(
-    Path(id): Path<i32>,
-    Query(query): Query<StreamQuery>,
-    State(state): State<AppState>,
-) -> Result<Response, StatusCode> {
-    require_token(query.token.as_deref(), &state.auth_token)?;
-
-    let (file_size, _mime_type) = state
-        .telegram_client
-        .get_file_info(id, query.source.clone())
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-
-    let telegram_client = state.telegram_client.clone();
-    const CHUNK_SIZE: i64 = 524288;
-    const PREFETCH_BUFFER: usize = 8;
-
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(PREFETCH_BUFFER);
-
-    let prefetch_client = telegram_client.clone();
-    let prefetch_source = query.source.clone();
-
-    tokio::spawn(async move {
-        let mut offset: i64 = 0;
-        let mut failures: u32 = 0;
-        const MAX_FAILURES: u32 = 5;
-
-        while offset < file_size {
-            let remaining = file_size - offset;
-            let limit = remaining.min(CHUNK_SIZE) as i32;
-
-            match prefetch_client
-                .stream_file_chunk(id, prefetch_source.clone(), offset, limit)
-                .await
-            {
-                Ok(data) => {
-                    let len = data.len() as i64;
-                    if len == 0 { break; }
-                    failures = 0;
-                    offset += len;
-                    if tx.send(Ok(data)).await.is_err() { break; }
-                }
-                Err(e) => {
-                    failures += 1;
-                    if failures >= MAX_FAILURES {
-                        let _ = tx.send(Err(e)).await;
-                        break;
-                    }
-                    tokio::time::sleep(tokio::time::Duration::from_millis(
-                        50 * failures as u64,
-                    )).await;
-                }
-            }
-        }
-    });
-
-    let byte_stream = stream! {
-        while let Some(result) = rx.recv().await {
-            match result {
-                Ok(data) => { yield Ok::<_, std::io::Error>(data); }
-                Err(e) => {
-                    yield Err(std::io::Error::new(std::io::ErrorKind::Other, e));
-                    break;
-                }
-            }
-        }
-        info!("Download complete for id={}", id);
-    };
-
-    let body = Body::from_stream(byte_stream);
-
-    let fallback_name = format!("video_{}.mp4", id);
-    let filename = query.filename.as_deref().unwrap_or(&fallback_name);
-    let safe = safe_filename(filename);
-
-    Ok(Response::builder()
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", safe),
-        )
-        .header(header::CONTENT_LENGTH, file_size)
-        .body(body)
-        .unwrap())
 }
 
 /// Get movie/series details from IMDb by title query

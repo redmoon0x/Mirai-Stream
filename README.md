@@ -7,8 +7,8 @@
     The Last Streaming App You Will Ever Need.
   </p>
 
-  [![Release](https://img.shields.io/github/v/release/deviprasadshetty-dev/Mirai-Stream?style=flat-square&color=10b981&label=STABLE)](https://github.com/deviprasadshetty-dev/Mirai-Stream/releases)
-  [![Platform](https://img.shields.io/badge/PLATFORM-WINDOWS-blue?style=flat-square&logo=windows&logoColor=white)](https://github.com/deviprasadshetty-dev/Mirai-Stream/releases)
+  [![Release](https://img.shields.io/github/v/release/redmoon0x/Mirai-Stream?style=flat-square&color=10b981&label=STABLE)](https://github.com/redmoon0x/Mirai-Stream/releases/latest)
+  [![Platform](https://img.shields.io/badge/PLATFORM-WINDOWS-blue?style=flat-square&logo=windows&logoColor=white)](https://github.com/redmoon0x/Mirai-Stream/releases/latest)
   [![Performance](https://img.shields.io/badge/RUST-BLAZING%20FAST-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 
   <br>
@@ -78,7 +78,7 @@ Mirai Stream has **NO servers**. We don't see what you watch. We don't track you
 
 ## 🏁 Get Started in 30 Seconds
 
-1.  **Download** the latest installer (`.msi` or `.exe`) from [Releases](https://github.com/deviprasadshetty-dev/Mirai-Stream/releases).
+1.  **Download** the [Windows installer (.exe)](https://github.com/redmoon0x/Mirai-Stream/releases/latest/download/Mirai-Stream_0.2.2_x64-setup.exe), or choose `.msi` from [Releases](https://github.com/redmoon0x/Mirai-Stream/releases/latest).
 2.  **Login** with your Telegram phone number (direct MTProto authentication — no third-party account needed).
 3.  **Watch**. That's it. Your library is already there waiting for you.
 
@@ -87,7 +87,7 @@ Mirai Stream has **NO servers**. We don't see what you watch. We don't track you
 ## 🧑‍💻 Build From Source
 
 ```bash
-git clone https://github.com/deviprasadshetty-dev/Mirai-Stream.git
+git clone https://github.com/redmoon0x/Mirai-Stream.git
 cd Mirai-Stream
 npm install
 ```
@@ -107,6 +107,12 @@ npm run tauri build   # release installer (.msi / .exe)
 ```
 
 `.env` is only needed at build time — `build.rs` bakes the credentials straight into the compiled binary, so anyone you share the built installer with can log in without setting anything up themselves.
+
+### UI checks
+
+Run `npm run test:ui` to check navigation, collection filters, search, dialogs, downloads, light mode, and compact layouts. Tests use Microsoft Edge on Windows and mock the Tauri/Telegram bridge; no account or API credentials are needed. Screenshots are saved in `test-results/`.
+
+For other platforms, install Chromium with `npx playwright install chromium` and run with `PLAYWRIGHT_CHANNEL=chromium npm run test:ui`.
 
 ---
 

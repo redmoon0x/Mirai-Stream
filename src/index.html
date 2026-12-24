@@ -1,16 +1,17 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TeleDrive</title>
+  <title>Mirai Stream — Your library</title>
   <!-- Preconnect to external APIs for faster first requests -->
   <link rel="preconnect" href="https://m.media-amazon.com">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="gloss.css">
 </head>
 
 
@@ -18,18 +19,36 @@
   <div id="app">
     <!-- Header -->
     <header class="header">
-      <div class="header-left">
-        <img src="logo.png" alt="Mirai Stream" class="header-logo-img">
-        <h1 class="logo">Mirai Stream</h1>
+      <div class="header-left header-breadcrumb">
+        <span class="header-workspace">Workspace</span>
+        <span class="header-slash" aria-hidden="true">/</span>
+        <span id="current-view-label">Library</span>
       </div>
       <div class="header-right">
-        <span id="status-indicator" class="status offline" style="display: none;">Disconnected</span>
+        <button id="header-search-btn" class="header-search" type="button" aria-label="Search your library (Control or Command K)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" width="17" height="17"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+          <span>Search library</span><kbd>Ctrl K</kbd>
+        </button>
+        <span id="status-indicator" class="status offline" style="display: none;" role="status">Disconnected</span>
       </div>
     </header>
 
     <!-- Auth Screen -->
     <section id="auth-screen" class="screen">
       <div class="auth-container">
+        <aside class="auth-intro">
+          <div class="auth-wordmark"><img src="logo.png" alt="" width="32" height="32"><span>mirai<span class="wordmark-dot">.</span></span></div>
+          <div class="auth-intro__body">
+            <span class="eyebrow">A cinema of your own</span>
+            <h1>Your collection.<br>Your kind of cinema.</h1>
+            <p>All the films and shows you keep on Telegram, in a space made for watching.</p>
+            <div class="auth-library-art" aria-hidden="true">
+              <div class="auth-film"><span>01 / THE COLLECTION</span><svg viewBox="0 0 120 140" fill="none"><circle cx="60" cy="70" r="38"/><circle cx="60" cy="70" r="25"/><path d="m52 55 24 15-24 15Z"/></svg><strong>Press play.</strong></div>
+              <div class="auth-film auth-film--back"><span>02 / ORIGINAL QUALITY</span><div class="auth-film__lines"></div><strong>No compromises.</strong></div>
+            </div>
+          </div>
+          <p class="auth-intro__footer"><span class="connection-dot"></span>Private by design. Direct to Telegram.</p>
+        </aside>
         <div class="auth-card">
           <!-- Logo and Branding -->
           <div class="auth-header">
@@ -51,7 +70,9 @@
               <li>Go to Settings &gt; Devices</li>
               <li>Tap Link Desktop Device and scan</li>
             </ol>
-            <p id="qr-status" class="qr-status">Waiting for scan...</p>
+            <p id="qr-status" class="qr-status" role="status">Waiting for scan...</p>
+            <p id="qr-countdown" class="qr-countdown"></p>
+            <button id="qr-retry-btn" class="btn btn-secondary btn-auth" type="button">Refresh QR code</button>
             <button id="use-phone-btn" class="btn btn-secondary btn-auth" type="button">Use phone number instead</button>
           </div>
 
@@ -69,7 +90,7 @@
           <div id="code-step" class="auth-step" style="display: none;">
             <div class="form-group">
               <label for="code-input">Verification Code</label>
-              <input type="text" id="code-input" placeholder="12345" autocomplete="off" maxlength="6">
+              <input type="text" id="code-input" placeholder="12345" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
             </div>
             <button id="code-btn" class="btn btn-primary btn-auth">Verify</button>
           </div>
@@ -84,7 +105,7 @@
             <button id="password-btn" class="btn btn-primary btn-auth">Submit</button>
           </div>
 
-          <div id="auth-error" class="error-message" style="display: none;"></div>
+          <div id="auth-error" class="error-message" style="display: none;" role="alert"></div>
           <div id="auth-loading" class="loading" style="display: none;">
             <div class="spinner"></div>
             <span>Please wait...</span>
@@ -134,34 +155,43 @@
       </div>
     </div>
 
-    <!-- Main Screen - Netflix/Hotstar Style -->
+    <!-- Library workspace -->
     <section id="main-screen" class="screen" style="display: none;">
 
       <!-- Left Sidebar -->
-      <nav class="sidebar">
+      <nav class="sidebar" aria-label="Main navigation">
         <div class="sidebar-logo">
-          <svg viewBox="0 0 24 24" fill="currentColor" width="28" height="28">
-            <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
-          </svg>
+          <img src="logo.png" alt="" width="32" height="32">
+          <span class="sidebar-wordmark">mirai<span class="wordmark-dot">.</span></span>
+          <span class="sidebar-edition">STREAM</span>
         </div>
         <div class="sidebar-nav">
-          <button class="sidebar-item active" data-view="home" title="Home">
+          <span class="sidebar-label">Workspace</span>
+          <button class="sidebar-item active" data-view="home" title="Library" aria-current="page">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
               <polyline points="9 22 9 12 15 12 15 22" />
             </svg>
+            <span>Library</span><span id="sidebar-library-count" class="sidebar-count">0</span>
           </button>
           <button class="sidebar-item" data-view="search" title="Search">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="11" cy="11" r="8" />
               <line x1="21" y1="21" x2="16.65" y2="16.65" />
             </svg>
+            <span>Search</span>
           </button>
           <button class="sidebar-item" data-view="sources" title="Sources">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
             </svg>
+            <span>Sources</span><span id="sidebar-sources-count" class="sidebar-count">1</span>
           </button>
+          <div class="sidebar-note">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="19" height="19"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7z"/><path d="m8 12 3 3 5-6"/></svg>
+            <strong>Your own little cinema.</strong>
+            <p>Original quality. No extra storage. Just your collection.</p>
+          </div>
         </div>
         <div class="sidebar-bottom">
           <button class="sidebar-item" id="settings-btn" title="Settings">
@@ -170,10 +200,13 @@
               <path
                 d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
             </svg>
+            <span>Settings</span>
           </button>
-          <div class="sidebar-user" id="sidebar-user">
-            <div class="sidebar-user-avatar" id="sidebar-user-initials"></div>
-          </div>
+          <button class="sidebar-user" id="sidebar-user" type="button" title="Account settings">
+            <span class="sidebar-user-avatar" id="sidebar-user-initials">ME</span>
+            <span class="sidebar-user-info"><strong id="sidebar-user-name">Your account</strong><span>Personal workspace</span></span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="16" height="16"><path d="m9 6 6 6-6 6"/></svg>
+          </button>
         </div>
       </nav>
 
@@ -188,7 +221,11 @@
       </div>
 
       <!-- Main Content Area -->
-      <div class="main-content">
+      <main class="main-content" id="main-content" aria-label="Library workspace">
+        <div class="library-heading" id="library-heading">
+          <div><span class="eyebrow">The good stuff, all here</span><h1>Your library</h1><p id="library-summary">Your personal collection, connected to Telegram.</p></div>
+          <button id="manage-sources-btn" class="btn btn-secondary" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" width="16" height="16"><path d="M12 5v14M5 12h14"/></svg>Manage sources</button>
+        </div>
 
         <!-- Hero Banner -->
         <div id="hero-banner" class="hero-banner">
@@ -196,7 +233,8 @@
           <video id="hero-video" class="hero-video" autoplay muted playsinline loop></video>
           <div class="hero-gradient"></div>
           <div class="hero-content">
-            <h1 class="hero-title" id="hero-title">Welcome to Mirai Stream</h1>
+            <div class="hero-eyebrow"><span></span>In the spotlight</div>
+            <h2 class="hero-title" id="hero-title">Your next great watch</h2>
             <div class="hero-meta" id="hero-meta">
               <span class="hero-badge">HD</span>
             </div>
@@ -207,44 +245,57 @@
                 <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20">
                   <path d="M8 5v14l11-7z" />
                 </svg>
-                Watch Now
+                Watch now
               </button>
-              <button class="btn btn-icon-lg" id="hero-add-btn" title="Add to Watchlist">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <line x1="12" y1="5" x2="12" y2="19" />
-                  <line x1="5" y1="12" x2="19" y2="12" />
-                </svg>
-              </button>
+              <button class="btn btn-hero-secondary" id="hero-details-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" width="18" height="18"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v1"/></svg>Details</button>
             </div>
           </div>
           <!-- Thumbnail carousel on right -->
-          <div class="hero-thumbnails" id="hero-thumbnails">
+          <div class="hero-thumbnails" id="hero-thumbnails" aria-label="Featured titles">
             <!-- Thumbnails rendered by JS -->
           </div>
         </div>
 
 
+        <!-- Continue Watching Section -->
+        <div id="continue-watching-section" class="content-section" style="display: none;">
+          <h2 class="section-title"><span>Continue Watching</span></h2>
+          <div id="continue-watching-row" class="content-row"></div>
+        </div>
+
         <!-- Latest Releases Section -->
         <div id="latest-releases-section" class="content-section">
-          <h2 class="section-title">Latest Releases</h2>
+          <h2 class="section-title"><span>Recently added<span class="section-caption">Fresh to your collection</span></span><button class="section-see-all"
+              data-target="latest-releases-row" type="button">See all</button></h2>
           <div id="latest-releases-row" class="content-row"></div>
         </div>
 
         <!-- Top Rated Section -->
         <div id="top-rated-section" class="content-section" style="display: none;">
-          <h2 class="section-title">Top Rated</h2>
+          <h2 class="section-title"><span>Top Rated</span><button class="section-see-all"
+              data-target="top-rated-row" type="button">See all</button></h2>
           <div id="top-rated-row" class="content-row"></div>
         </div>
 
         <!-- Action Movies Section -->
         <div id="action-movies-section" class="content-section" style="display: none;">
-          <h2 class="section-title">Action & Adventure</h2>
+          <h2 class="section-title"><span>Action &amp; Adventure</span><button class="section-see-all"
+              data-target="action-movies-row" type="button">See all</button></h2>
           <div id="action-movies-row" class="content-row"></div>
         </div>
 
         <!-- All Movies Section (Fallback Grid) -->
         <div id="all-movies-section" class="content-section">
-          <h2 class="section-title">All Movies</h2>
+          <div class="collection-heading"><h2 class="section-title">The collection <span id="collection-count" class="collection-count">0 titles</span></h2></div>
+          <div class="collection-toolbar">
+            <div class="collection-filters" role="group" aria-label="Filter collection">
+              <button type="button" class="collection-filter active" data-library-filter="all" aria-pressed="true">All titles</button>
+              <button type="button" class="collection-filter" data-library-filter="movies" aria-pressed="false">Movies</button>
+              <button type="button" class="collection-filter" data-library-filter="series" aria-pressed="false">TV shows</button>
+            </div>
+            <label class="collection-sort"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="16" height="16"><path d="M4 7h16M7 12h10M10 17h4"/></svg><span class="sr-only">Sort collection</span><select id="sort-select"><option value="recent">Recently added</option><option value="title">Title A–Z</option></select></label>
+          </div>
+          <div id="collection-empty" class="collection-empty" style="display:none;" role="status">No titles in this category yet. Try another filter.</div>
           <div id="movie-grid" class="movie-grid">
             <!-- Movie cards rendered here -->
           </div>
@@ -257,19 +308,24 @@
               <path
                 d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" />
             </svg>
-            <p>No media files found</p>
+            <h3>A good collection starts somewhere.</h3>
+            <p>Add videos to your Telegram Saved Messages, or connect a channel to bring your library here.</p>
+            <button class="btn btn-primary" id="empty-add-source-btn" type="button">Connect a source</button>
           </div>
         </div>
 
         <!-- Search View (hidden by default) -->
         <div id="search-view" class="search-page" style="display: none;">
           <div class="search-page__header">
+            <span class="eyebrow">Find your next watch</span>
+            <h1 class="page-title">Search your library</h1>
+            <p class="page-description">Search films and shows across your Telegram chats.</p>
             <div class="search-bar">
               <svg class="search-bar__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="11" cy="11" r="8" />
                 <line x1="21" y1="21" x2="16.65" y2="16.65" />
               </svg>
-              <input type="text" id="search-input" class="search-bar__input" placeholder="Movies, shows and more">
+              <input type="text" id="search-input" class="search-bar__input" placeholder="Search movies, shows, or filenames…" aria-label="Search movies and shows">
             </div>
           </div>
           <div class="search-page__content">
@@ -290,10 +346,11 @@
         <!-- Sources View (hidden by default) -->
         <div id="sources-view" class="sources-page" style="display: none;">
           <div class="sources-page__content">
+            <div class="page-heading"><div><span class="eyebrow">Connected to your collection</span><h1 class="page-title">Sources</h1><p class="page-description">Your Telegram chats, brought together in one library.</p></div><button class="btn btn-primary" id="add-source-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" width="16" height="16"><path d="M12 5v14M5 12h14"/></svg>Add source</button></div>
             <!-- My Sources Section -->
             <div class="sources-section">
-              <h2 class="sources-section__title">My Sources</h2>
-              <p class="sources-section__subtitle">Click on a source to browse its movies</p>
+              <h2 class="sources-section__title">Your sources</h2>
+              <p class="sources-section__subtitle">Choose a source to browse its collection.</p>
               <div id="my-sources-grid" class="sources-grid">
                 <!-- Source cards will be rendered here -->
               </div>
@@ -310,7 +367,7 @@
             <div class="sources-section sources-section--discover">
               <div class="sources-section__header">
                 <div>
-                  <h2 class="sources-section__title">Discover Sources</h2>
+                  <h2 class="sources-section__title">Discover more</h2>
                   <p class="sources-section__subtitle">Groups, channels, and contacts with video files</p>
                 </div>
                 <div class="search-bar search-bar--sources">
@@ -319,7 +376,7 @@
                     <line x1="21" y1="21" x2="16.65" y2="16.65" />
                   </svg>
                   <input type="text" id="discover-search-input" class="search-bar__input"
-                    placeholder="Search chats to add...">
+                    placeholder="Search your chats…" aria-label="Search chats to add as sources">
                 </div>
                 <button id="discover-sources-btn" class="btn btn-primary">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
@@ -362,7 +419,9 @@
         <!-- Settings View (hidden by default) -->
         <div id="settings-view" class="settings-page" style="display: none;">
           <div class="settings-page__content">
+            <span class="eyebrow">Make yourself at home</span>
             <h1 class="settings-page__title">Settings</h1>
+            <p class="page-description">Your account, library, and the way you watch.</p>
 
             <!-- User Profile Section -->
             <div class="settings-section">
@@ -386,7 +445,7 @@
                   <span>Dark Mode</span>
                 </div>
                 <label class="toggle-switch">
-                  <input type="checkbox" id="theme-toggle-checkbox">
+                  <input type="checkbox" id="theme-toggle-checkbox" aria-label="Dark mode">
                   <span class="toggle-slider"></span>
                 </label>
               </div>
@@ -402,6 +461,13 @@
                 <div><strong id="analytics-offline-size">0 B</strong><span>Offline storage</span></div>
               </div>
               <button id="refresh-analytics-btn" class="settings-action-btn">Refresh analytics</button>
+            </div>
+
+            <!-- Downloads Section -->
+            <div class="settings-section">
+              <h2 class="settings-section__title">Downloads</h2>
+              <div id="downloads-list" class="downloads-list"></div>
+              <p id="downloads-empty" class="settings-help">Nothing downloading right now.</p>
             </div>
 
             <div class="settings-section">
@@ -429,23 +495,23 @@
 
             <!-- App Info -->
             <div class="settings-section settings-section--footer">
-              <p class="settings-app-info">Mirai Stream v1.0.0</p>
+              <p class="settings-app-info">Mirai Stream</p>
               <p class="settings-app-info">Powered by Telegram</p>
             </div>
           </div>
         </div>
 
-      </div>
+      </main>
     </section>
 
 
     <!-- Add Source Modal -->
     <div id="add-source-modal" class="modal" style="display: none;">
       <div class="modal-backdrop"></div>
-      <div class="modal-content">
+      <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="source-modal-title" tabindex="-1">
         <div class="modal-header">
-          <h3>Add Media Source</h3>
-          <button id="close-source-modal" class="btn btn-icon-sm">
+          <h3 id="source-modal-title">Connect a source</h3>
+          <button id="close-source-modal" class="btn btn-icon-sm" aria-label="Close source dialog">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
               <line x1="18" y1="6" x2="6" y2="18"></line>
               <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -474,8 +540,8 @@
     <!-- Movie Detail Modal -->
     <div id="detail-modal" class="detail-modal" style="display:none;">
       <div class="detail-modal__backdrop" id="detail-modal-backdrop"></div>
-      <div class="detail-modal__panel">
-        <button class="detail-modal__close" id="detail-modal-close">
+      <div class="detail-modal__panel" role="dialog" aria-modal="true" aria-labelledby="detail-title" tabindex="-1">
+        <button class="detail-modal__close" id="detail-modal-close" aria-label="Close title details">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="20" height="20">
             <line x1="18" y1="6" x2="6" y2="18"></line>
             <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -495,6 +561,13 @@
             <button class="btn btn-primary btn-lg" id="detail-play-btn">
               <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><path d="M8 5v14l11-7z"/></svg>
               Watch Now
+            </button>
+            <button class="btn btn-secondary btn-lg" id="detail-restart-btn" style="display:none;">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
+                <polyline points="1 4 1 10 7 10"/>
+                <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>
+              </svg>
+              Start over
             </button>
             <button class="btn btn-secondary btn-lg" id="detail-download-btn">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
@@ -518,203 +591,9 @@
       </div>
     </div>
 
-    <!-- In-App Video Player Screen -->
-    <section id="player-screen" class="player-screen" style="display:none;">
-      <!-- Video Element -->
-      <video id="video-player" class="player-video" preload="metadata" playsinline></video>
-
-      <!-- Center Play Button (visible when paused) -->
-      <div class="player-center-play" id="player-center-play">
-        <svg viewBox="0 0 24 24" fill="currentColor" width="64" height="64"><path d="M8 5v14l11-7z"/></svg>
-      </div>
-
-      <!-- Loading Spinner -->
-      <div class="player-loading" id="player-loading">
-        <div class="player-loading__spinner"></div>
-        <span class="player-loading__text">Loading...</span>
-      </div>
-
-      <!-- Error Overlay -->
-      <div class="player-error" id="player-error" style="display:none;">
-        <div class="player-error__content">
-          <div class="player-error__icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="48" height="48">
-              <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
-            </svg>
-          </div>
-          <h3 class="player-error__title">Playback Error</h3>
-          <p class="player-error__message" id="player-error-message"></p>
-          <div class="player-error__actions">
-            <button class="btn btn-primary" id="player-retry-btn">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
-              Retry
-            </button>
-            <button class="btn btn-secondary" id="player-error-external-btn">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M15 3h6v6"/><path d="M10 14L21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
-              Open in VLC
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Top Gradient + Controls Bar -->
-      <div class="player-controls-overlay" id="player-controls">
-        <!-- Top Bar -->
-        <div class="player-top-bar">
-          <button class="player-btn player-btn--back" id="player-back-btn" title="Back">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="24" height="24">
-              <polyline points="15 18 9 12 15 6"/>
-            </svg>
-          </button>
-          <div class="player-title" id="player-title">Movie Title</div>
-          <div class="player-top-actions">
-            <!-- Audio Track Selector -->
-            <div class="player-menu-container" id="audio-track-selector" style="display:none;">
-              <button class="player-btn" id="audio-track-btn" title="Audio Track">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
-                  <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
-                </svg>
-              </button>
-              <div class="player-menu" id="audio-track-menu">
-                <div class="player-menu__header">Audio</div>
-                <div class="player-menu__list" id="audio-track-list">
-                  <!-- Audio tracks rendered dynamically -->
-                </div>
-              </div>
-            </div>
-            <!-- Subtitle Selector -->
-            <div class="player-menu-container" id="subtitle-selector">
-              <button class="player-btn" id="subtitle-btn" title="Subtitles">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
-                  <path d="M21 4H3a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h18a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><path d="M7 12h4"/><path d="M13 12h4"/><path d="M7 16h10"/>
-                </svg>
-              </button>
-              <div class="player-menu" id="subtitle-menu">
-                <div class="player-menu__header">Subtitles</div>
-                <div class="player-menu__list" id="subtitle-track-list">
-                  <!-- Subtitle tracks rendered dynamically -->
-                </div>
-              </div>
-            </div>
-            <!-- Playback Speed -->
-            <div class="player-menu-container" id="speed-selector">
-              <button class="player-btn" id="speed-btn" title="Playback Speed">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
-                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
-                </svg>
-              </button>
-              <div class="player-menu" id="speed-menu">
-                <div class="player-menu__header">Speed</div>
-                <div class="player-menu__list" id="speed-track-list">
-                  <button class="player-menu__item" data-speed="0.25">0.25x</button>
-                  <button class="player-menu__item" data-speed="0.5">0.5x</button>
-                  <button class="player-menu__item" data-speed="0.75">0.75x</button>
-                  <button class="player-menu__item active" data-speed="1">Normal</button>
-                  <button class="player-menu__item" data-speed="1.25">1.25x</button>
-                  <button class="player-menu__item" data-speed="1.5">1.5x</button>
-                  <button class="player-menu__item" data-speed="1.75">1.75x</button>
-                  <button class="player-menu__item" data-speed="2">2x</button>
-                </div>
-              </div>
-            </div>
-            <!-- Download -->
-            <button class="player-btn" id="player-download-btn" title="Download">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                <polyline points="7 10 12 15 17 10"/>
-                <line x1="12" y1="15" x2="12" y2="3"/>
-              </svg>
-            </button>
-            <!-- External Player -->
-            <button class="player-btn" id="player-external-btn" title="Open in VLC">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
-                <path d="M15 3h6v6"/><path d="M10 14L21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
-              </svg>
-            </button>
-          </div>
-        </div>
-
-        <!-- Bottom Bar -->
-        <div class="player-bottom-bar">
-          <!-- Progress Bar -->
-          <div class="player-progress-container" id="player-progress-container">
-            <div class="player-progress-bar" id="player-progress-bar">
-              <div class="player-progress-buffered" id="player-progress-buffered"></div>
-              <div class="player-progress-played" id="player-progress-played">
-                <div class="player-progress-thumb" id="player-progress-thumb"></div>
-              </div>
-              <div class="player-progress-tooltip" id="player-progress-tooltip">0:00</div>
-            </div>
-          </div>
-
-          <!-- Controls Row -->
-          <div class="player-controls-row">
-            <div class="player-controls-left">
-              <button class="player-btn" id="player-play-btn" title="Play/Pause">
-                <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor" width="24" height="24"><path d="M8 5v14l11-7z"/></svg>
-                <svg class="icon-pause" viewBox="0 0 24 24" fill="currentColor" width="24" height="24" style="display:none"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
-              </button>
-              <button class="player-btn" id="player-skip-back" title="Rewind 10s">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
-                  <path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>
-                </svg>
-                <span class="player-btn__label">-10s</span>
-              </button>
-              <button class="player-btn" id="player-skip-forward" title="Forward 10s">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
-                  <path d="M23 4v6h-6"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-                </svg>
-                <span class="player-btn__label">+10s</span>
-              </button>
-              <!-- Volume -->
-              <div class="player-volume-container">
-                <button class="player-btn" id="player-volume-btn" title="Mute/Unmute">
-                  <svg class="icon-volume-high" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
-                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
-                  </svg>
-                  <svg class="icon-volume-low" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22" style="display:none">
-                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
-                  </svg>
-                  <svg class="icon-volume-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22" style="display:none">
-                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>
-                  </svg>
-                </button>
-                <div class="player-volume-slider-container">
-                  <input type="range" class="player-volume-slider" id="player-volume-slider" min="0" max="1" step="0.01" value="1">
-                </div>
-              </div>
-              <!-- Time Display -->
-              <div class="player-time-display">
-                <span id="player-current-time">0:00</span>
-                <span class="player-time-separator">/</span>
-                <span id="player-duration">0:00</span>
-              </div>
-            </div>
-
-            <div class="player-controls-right">
-              <!-- PiP -->
-              <button class="player-btn" id="player-pip-btn" title="Picture-in-Picture">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
-                  <rect x="2" y="3" width="20" height="14" rx="2"/><rect x="11" y="9" width="9" height="6" rx="1"/>
-                </svg>
-              </button>
-              <!-- Fullscreen -->
-              <button class="player-btn" id="player-fullscreen-btn" title="Fullscreen">
-                <svg class="icon-enter-fs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
-                  <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
-                </svg>
-                <svg class="icon-exit-fs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22" style="display:none">
-                  <polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>
-                </svg>
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
   </div>
 
+  <div id="app-toast" class="app-toast" role="alert" style="display:none;"></div>
   <script src="assets/hls.min.js"></script>
   <script src="main.js"></script>
 </body>

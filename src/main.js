@@ -16,7 +16,6 @@ const BACKEND_URL = 'http://127.0.0.1:8765';
 
 let mediaFiles = [];
 let isLoading = false;
-let lastMessageId = 0;
 let backendToken = '';
 
 // ===========================================
@@ -33,26 +32,6 @@ const movieCache = new Map();
 
 // Request deduplication for in-flight movie info requests
 const pendingMovieRequests = new Map();
-
-// ===========================================
-// LAZY LOADING WITH INTERSECTION OBSERVER
-// ===========================================
-
-const imageObserver = new IntersectionObserver((entries, observer) => {
-    entries.forEach(entry => {
-        if (entry.isIntersecting) {
-            const img = entry.target;
-            if (img.dataset.src) {
-                img.src = img.dataset.src;
-                img.removeAttribute('data-src');
-            }
-            observer.unobserve(img);
-        }
-    });
-}, {
-    rootMargin: '100px',
-    threshold: 0.1
-});
 
 /**
  * Get from cache — checks L1 memory first, then L2 localStorage
@@ -171,45 +150,6 @@ function cleanExpiredCache() {
 // Clean cache every 10 minutes
 setInterval(cleanExpiredCache, 10 * 60 * 1000);
 
-// ===========================================
-// ADAPTIVE STREAMING - Network Quality Detection
-// ===========================================
-
-let estimatedNetworkQuality = 'auto'; // low, medium, high, auto
-let lastDownloadSpeed = 0; // bytes per second
-
-/**
- * Estimate network quality using Navigator.connection API or download speed tracking
- * Returns: 'low', 'medium', 'high'
- */
-function getNetworkQuality() {
-    // Try Navigator.connection API (available in some browsers)
-    if (navigator.connection) {
-        const conn = navigator.connection;
-        const effectiveType = conn.effectiveType; // '4g', '3g', '2g', 'slow-2g'
-        const downlink = conn.downlink; // Mbps estimate
-
-        if (effectiveType === '4g' && downlink >= 5) {
-            return 'high';  // Fast connection: 1MB chunks
-        } else if (effectiveType === '4g' || effectiveType === '3g') {
-            return 'medium'; // Moderate connection: 512KB chunks
-        } else {
-            return 'low';  // Slow connection: 256KB chunks
-        }
-    }
-
-    // Fallback: use tracked download speed if available
-    if (lastDownloadSpeed > 0) {
-        const mbps = (lastDownloadSpeed * 8) / (1024 * 1024);
-        if (mbps >= 10) return 'high';
-        if (mbps >= 2) return 'medium';
-        return 'low';
-    }
-
-    // Default to medium (balanced)
-    return 'medium';
-}
-
 /**
  * Build stream URL with quality parameter
  */
@@ -230,24 +170,21 @@ function buildBackendUrl(path, params = {}) {
 }
 
 function buildStreamUrl(messageId, sourceId = null) {
-    const quality = getNetworkQuality();
     const file = mediaFiles.find(item => item.message_id === messageId);
     return buildBackendUrl(`/stream/${messageId}`, {
-        quality,
         source: sourceId,
         filename: file?.file_name || currentFileName,
     });
 }
 
-function buildDownloadUrl(messageId, sourceId = null, fileName = null) {
-    const params = { source: sourceId };
-    if (fileName) params.filename = fileName;
-    return buildBackendUrl(`/download/${messageId}`, params);
-}
-
 async function downloadFile(messageId, fileName, sourceId = null) {
     const button = document.querySelector(`[data-message-id="${messageId}"] [data-download]`);
-    if (button) button.disabled = true;
+    if (button) {
+        button.disabled = true;
+        button.classList.add('is-downloading');
+    }
+    scheduleDownloadsPanelRefresh();
+
     try {
         const item = await invoke('download_offline', {
             messageId,
@@ -258,24 +195,199 @@ async function downloadFile(messageId, fileName, sourceId = null) {
         await refreshStorageAnalytics();
         console.log('Saved for offline viewing:', item.local_path);
     } catch (error) {
-        showError(`Download failed: ${error}`);
+        // Cancelling is a user action, not a failure worth an alert.
+        if (!/cancel/i.test(String(error || ''))) {
+            showError(`Download failed: ${error}`);
+        }
     } finally {
-        if (button) button.disabled = false;
+        if (button) {
+            button.disabled = false;
+            button.classList.remove('is-downloading');
+            button.style.removeProperty('--download-progress');
+            button.title = 'Download';
+        }
+        setTimeout(refreshDownloadsPanel, 250);
     }
 }
 
-let hasMoreFiles = true;
-let currentSort = 'date-desc';
 let currentMessageId = null;
 let currentStreamUrl = null;
-let currentPlayerFile = null;
 const offlineFiles = new Map();
-let liveSyncTimer = null;
+let liveSyncUnlisten = null;
 
-// Watch Progress State
-let watchProgress = { version: 1, items: {} };
-let progressSaveTimer = null;
 let currentFileName = null;  // Track current playing file name
+
+// ===========================================
+// CONTINUE WATCHING / DOWNLOADS
+// ===========================================
+
+// Saved playback positions, keyed "source:messageId".
+let resumeEntries = [];
+const resumeMap = new Map();
+// Resume entry for the file currently shown in the detail modal.
+let detailResume = null;
+// Debounce handle for re-rendering the downloads panel on progress events.
+let downloadsPanelTimer = null;
+
+function resumeKey(sourceId, messageId) {
+    return `${sourceId && sourceId !== 'me' ? sourceId : 'me'}:${messageId}`;
+}
+
+function resolveSourceId(messageId, sourceIdOverride = null) {
+    const mediaFile = mediaFiles.find(file => file.message_id === messageId);
+    if (sourceIdOverride && sourceIdOverride !== 'me') return sourceIdOverride;
+    if (activeSourceId && activeSourceId !== 'me') return activeSourceId;
+    return mediaFile?.sourceId || 'me';
+}
+
+function fileResume(file) {
+    return resumeMap.get(resumeKey(file?.sourceId, file?.message_id)) || null;
+}
+
+function resumeProgressHTML(file) {
+    const entry = fileResume(file);
+    if (!entry || !entry.file_size) return '';
+    const pct = Math.max(2, Math.min(100, (entry.position_bytes / entry.file_size) * 100));
+    return `<div class="movie-card__progress"><span style="width:${pct.toFixed(1)}%"></span></div>`;
+}
+
+function formatClock(seconds) {
+    if (!seconds || seconds < 0) return '0:00';
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = Math.floor(seconds % 60);
+    return h > 0
+        ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+        : `${m}:${String(s).padStart(2, '0')}`;
+}
+
+async function loadResumeEntries() {
+    try {
+        resumeEntries = await invoke('list_resume') || [];
+    } catch (error) {
+        console.warn('Could not load playback positions:', error);
+        resumeEntries = [];
+    }
+    resumeMap.clear();
+    resumeEntries.forEach(entry => resumeMap.set(resumeKey(entry.source_id, entry.message_id), entry));
+}
+
+/**
+ * Rail of half-watched titles, matched against the library so we only show
+ * files we can actually open from here.
+ */
+async function renderContinueWatching(reload = true) {
+    const section = document.getElementById('continue-watching-section');
+    const row = document.getElementById('continue-watching-row');
+    if (!section || !row) return;
+
+    if (reload) await loadResumeEntries();
+
+    const byKey = new Map(mediaFiles.map(file => [resumeKey(file.sourceId, file.message_id), file]));
+    const files = resumeEntries
+        .map(entry => byKey.get(resumeKey(entry.source_id, entry.message_id)))
+        .filter(Boolean);
+
+    if (files.length === 0 || currentView !== 'home') {
+        section.style.display = 'none';
+        row.innerHTML = '';
+        return;
+    }
+
+    section.style.display = 'block';
+    await renderSectionRowOptimized(files, row);
+}
+
+/** Fill the Downloads section of the settings page. */
+async function refreshDownloadsPanel() {
+    const list = document.getElementById('downloads-list');
+    const empty = document.getElementById('downloads-empty');
+    if (!list) return;
+
+    let active = [];
+    try { active = await invoke('list_active_downloads') || []; } catch (error) { console.warn('Active downloads unavailable:', error); }
+
+    let done = [];
+    try { done = await refreshOfflineFiles() || []; } catch (error) { console.warn('Offline index unavailable:', error); }
+
+    if (active.length === 0 && done.length === 0) {
+        list.innerHTML = '';
+        if (empty) empty.style.display = 'block';
+        return;
+    }
+    if (empty) empty.style.display = 'none';
+
+    const activeRows = active.map(item => {
+        const pct = item.total > 0 ? Math.min(100, Math.floor((item.downloaded / item.total) * 100)) : 0;
+        const size = item.total > 0
+            ? `${formatBytes(item.downloaded)} / ${formatBytes(item.total)}`
+            : formatBytes(item.downloaded);
+        return `
+            <div class="download-row">
+                <div class="download-row__info">
+                    <span class="download-row__name">${escapeHtml(item.file_name)}</span>
+                    <span class="download-row__meta">${size} · ${pct}%</span>
+                    <div class="download-row__bar"><span style="width:${pct}%"></span></div>
+                </div>
+                <button class="download-row__action" type="button"
+                    data-cancel-message="${item.message_id}"
+                    data-cancel-source="${escapeHtml(item.source_id)}">Cancel</button>
+            </div>`;
+    }).join('');
+
+    const doneRows = done.map(item => `
+        <div class="download-row download-row--done">
+            <div class="download-row__info">
+                <span class="download-row__name">${escapeHtml(item.file_name)}</span>
+                <span class="download-row__meta">${formatBytes(item.file_size)} · saved offline</span>
+            </div>
+            <span class="download-row__badge">✓</span>
+        </div>`).join('');
+
+    list.innerHTML = activeRows + doneRows;
+
+    list.querySelectorAll('[data-cancel-message]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            try {
+                await invoke('cancel_download', {
+                    messageId: Number(btn.dataset.cancelMessage),
+                    sourceId: btn.dataset.cancelSource === 'me' ? null : btn.dataset.cancelSource
+                });
+            } catch (error) {
+                console.warn('Cancel failed:', error);
+            }
+            setTimeout(refreshDownloadsPanel, 300);
+        });
+    });
+}
+
+function scheduleDownloadsPanelRefresh() {
+    if (downloadsPanelTimer) return;
+    downloadsPanelTimer = setTimeout(() => {
+        downloadsPanelTimer = null;
+        if (document.getElementById('downloads-list') && elements.settingsView?.style.display === 'block') {
+            refreshDownloadsPanel();
+        }
+    }, 400);
+}
+
+/** One global listener: updates card rings and the downloads panel live. */
+function startDownloadProgressTracking() {
+    listen('download-progress', ({ payload }) => {
+        if (!payload) return;
+
+        const button = document.querySelector(`[data-message-id="${payload.messageId}"] [data-download]`);
+        if (button && payload.total) {
+            const pct = Math.max(0, Math.min(100, Math.floor((payload.downloaded / payload.total) * 100)));
+            button.classList.add('is-downloading');
+            button.style.setProperty('--download-progress', `${pct}%`);
+            button.title = `Downloading… ${pct}%`;
+        }
+
+        scheduleDownloadsPanelRefresh();
+    });
+}
 
 // Source Management State
 let sourcesConfig = { version: 1, sources: [{ id: 'me', source_type: 'saved', name: 'Saved Messages', is_default: true }], active_source_id: 'me' };
@@ -283,6 +395,13 @@ let activeSourceId = 'me';
 let heroRotationInterval = null;
 const HERO_ROTATION_DELAY = 8000;
 let movieGridRenderGeneration = 0;
+let currentView = 'home';
+let libraryFilter = 'all';
+let librarySort = 'recent';
+let libraryStats = { movies: 0, series: 0 };
+let toastTimer = null;
+const dialogStack = [];
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
 // ===========================================
 // DOM ELEMENTS
@@ -308,6 +427,7 @@ const elements = {
     passwordHint: document.getElementById('password-hint'),
     qrCode: document.getElementById('qr-code'),
     qrStatus: document.getElementById('qr-status'),
+    qrCountdown: document.getElementById('qr-countdown'),
 
     // Auth UI
     authTitle: document.getElementById('auth-title'),
@@ -318,6 +438,7 @@ const elements = {
     // Buttons
     phoneBtn: document.getElementById('phone-btn'),
     useQrBtn: document.getElementById('use-qr-btn'),
+    qrBtn: document.getElementById('qr-retry-btn'),
     usePhoneBtn: document.getElementById('use-phone-btn'),
     codeBtn: document.getElementById('code-btn'),
     passwordBtn: document.getElementById('password-btn'),
@@ -328,22 +449,6 @@ const elements = {
     movieGrid: document.getElementById('movie-grid'),
     loadingMore: document.getElementById('loading-more'),
     emptyState: document.getElementById('empty-state'),
-
-    // Player
-    videoPlayer: document.getElementById('video-player'),
-    playerScreen: document.getElementById('player-screen'),
-    playerBackBtn: document.getElementById('player-back-btn'),
-    playerTitle: document.getElementById('player-title'),
-    playerLoading: document.getElementById('player-loading'),
-    playerError: document.getElementById('player-error'),
-    playerErrorMessage: document.getElementById('player-error-message'),
-    playerExternalBtn: document.getElementById('player-external-btn'),
-    playerDownloadBtn: document.getElementById('player-download-btn'),
-    playerErrorExternalBtn: document.getElementById('player-error-external-btn'),
-    playerRetryBtn: document.getElementById('player-retry-btn'),
-    audioTrackSelector: document.getElementById('audio-track-selector'),
-
-
     // Home Sections
     latestReleasesRow: document.getElementById('latest-releases-row'),
     topRatedSection: document.getElementById('top-rated-section'),
@@ -421,6 +526,7 @@ const elements = {
 
 // Stream URL remains HTTP for video players
 const { invoke, convertFileSrc } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
 
 // ===========================================
 // OPTIMIZATION UTILITIES
@@ -441,23 +547,6 @@ function debounce(func, wait) {
         };
         clearTimeout(timeout);
         timeout = setTimeout(later, wait);
-    };
-}
-
-/**
- * Throttle function - limits function calls to once per interval
- * @param {Function} func - Function to throttle
- * @param {number} limit - Limit in ms
- * @returns {Function} Throttled function
- */
-function throttle(func, limit) {
-    let inThrottle;
-    return function (...args) {
-        if (!inThrottle) {
-            func.apply(this, args);
-            inThrottle = true;
-            setTimeout(() => inThrottle = false, limit);
-        }
     };
 }
 
@@ -499,7 +588,6 @@ async function batchFetchMovieInfo(files, batchSize = 5) {
 
 // Track active intervals for cleanup
 const activeIntervals = new Set();
-const activeEventListeners = [];
 
 /**
  * Register an interval for cleanup tracking
@@ -541,15 +629,6 @@ function formatBytes(bytes) {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
-function formatDate(timestamp) {
-    const date = new Date(timestamp * 1000);
-    return date.toLocaleDateString('en-US', {
-        year: 'numeric',
-        month: 'short',
-        day: 'numeric'
-    });
-}
-
 function formatDuration(seconds) {
     if (!seconds) return '';
     const h = Math.floor(seconds / 3600);
@@ -561,11 +640,12 @@ function formatDuration(seconds) {
 }
 
 function showError(message) {
-    elements.authError.textContent = message;
-    elements.authError.style.display = 'block';
-    setTimeout(() => {
-        elements.authError.style.display = 'none';
-    }, 5000);
+    const target = elements.authScreen.style.display !== 'none'
+        ? elements.authError : document.getElementById('app-toast');
+    clearTimeout(toastTimer);
+    target.textContent = String(message);
+    target.style.display = 'block';
+    toastTimer = setTimeout(() => { target.style.display = 'none'; }, 6000);
 }
 
 function setLoading(loading) {
@@ -584,6 +664,89 @@ function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
     return div.innerHTML;
+}
+
+/** Escape a value for use inside a double-quoted HTML attribute. */
+function escapeAttr(value) {
+    return escapeHtml(value == null ? '' : String(value)).replace(/"/g, '&quot;');
+}
+
+/**
+ * Attributes for a poster <img>. The CSP forbids inline handlers, so the
+ * fallback URL travels in a data attribute and is applied by the delegated
+ * error listener installed with the event listeners.
+ */
+function posterFallbackAttrs(fallbackUrl) {
+    return fallbackUrl ? ` data-fallback="${escapeAttr(fallbackUrl)}"` : '';
+}
+
+/**
+ * Image `error` events don't bubble, and the app's CSP blocks inline handlers,
+ * so both the poster fallback and card clicks are handled here by delegation.
+ */
+function installPosterFallbacks() {
+    document.addEventListener('error', (event) => {
+        const img = event.target;
+        if (!(img instanceof HTMLImageElement)) return;
+
+        // Cast headshots: hide the image and reveal the initials placeholder.
+        if (img.dataset.fallbackHide !== undefined) {
+            img.style.display = 'none';
+            if (img.nextElementSibling) img.nextElementSibling.style.display = 'flex';
+            return;
+        }
+
+        // First failure of a poster: try the Telegram thumbnail.
+        const fallback = img.dataset.fallback;
+        if (fallback && img.dataset.fallbackUsed !== '1') {
+            img.dataset.fallbackUsed = '1';
+            img.src = fallback;
+            return;
+        }
+
+        // Nothing left to try; let the card show its placeholder artwork.
+        const card = img.closest('.movie-card, .series-card, .movie-poster-card');
+        if (card) card.classList.add('poster-error');
+        else img.style.display = 'none';
+    }, true);
+
+    // Cards rendered as HTML strings used to carry an inline onclick, which the
+    // CSP blocks. Dispatch through a data attribute instead.
+    document.addEventListener('click', (event) => {
+        const download = event.target.closest('[data-download]');
+        if (download) {
+            const owner = download.closest('[data-open-message-id]');
+            if (owner) downloadFile(Number(owner.dataset.openMessageId), owner.dataset.openFileName, owner.dataset.openSourceId || null);
+            return;
+        }
+        const card = event.target.closest('[data-open-message-id]');
+        if (!card) return;
+        const messageId = Number(card.dataset.openMessageId);
+        if (!messageId) return;
+        showDetailModal(
+            messageId,
+            card.dataset.openFileName || '',
+            card.dataset.openSourceId || null
+        );
+    });
+}
+
+// Dialog focus stays within the active sheet and returns to its trigger.
+function focusDialog(panel, close) {
+    if (dialogStack.some(item => item.panel === panel)) return;
+    dialogStack.push({ panel, close, trigger: document.activeElement });
+    elements.mainScreen.inert = true;
+    document.querySelector('.header').inert = true;
+    (panel.querySelector('input:not([type="hidden"]), button') || panel).focus();
+}
+
+function releaseDialog(panel) {
+    const index = dialogStack.findIndex(item => item.panel === panel);
+    if (index < 0) return;
+    const [item] = dialogStack.splice(index, 1);
+    elements.mainScreen.inert = dialogStack.length > 0;
+    document.querySelector('.header').inert = dialogStack.length > 0;
+    if (item.trigger?.isConnected) item.trigger.focus({ preventScroll: true });
 }
 
 // ===========================================
@@ -605,247 +768,56 @@ function setTheme(theme) {
     }
 }
 
-function toggleTheme() {
-    const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
-    const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
-    setTheme(newTheme);
+function refreshHomeVisibility() {
+    const home = currentView === 'home';
+    document.getElementById('library-heading').style.display = home ? 'flex' : 'none';
+    elements.heroBanner.style.display = home && mediaFiles.length ? 'block' : 'none';
+    elements.allMoviesSection.style.display = home ? 'block' : 'none';
+    document.getElementById('latest-releases-section').style.display = home && libraryStats.movies ? 'block' : 'none';
+    if (!home) document.getElementById('continue-watching-section').style.display = 'none';
+    elements.topRatedSection.style.display = 'none';
+    elements.actionSection.style.display = 'none';
 }
 
-function switchToSettingsView() {
-    // Remove active from all sidebar items
-    elements.sidebarItems.forEach(i => i.classList.remove('active'));
-
-    // Hide all views
-    if (elements.searchView) elements.searchView.style.display = 'none';
-    if (elements.sourcesView) elements.sourcesView.style.display = 'none';
-    if (elements.heroBanner) elements.heroBanner.style.display = 'none';
-    if (elements.allMoviesSection) elements.allMoviesSection.style.display = 'none';
-    const latestSection = document.getElementById('latest-releases-section');
-    if (latestSection) latestSection.style.display = 'none';
-
-    // Show settings view
-    if (elements.settingsView) elements.settingsView.style.display = 'block';
-}
-
-// ===========================================
-// WATCH PROGRESS MANAGEMENT
-// ===========================================
-
-/**
- * Load watch progress from Telegram Saved Messages
- */
-async function loadWatchProgress() {
-    try {
-        const data = await invoke('get_watch_progress');
-        if (data && data.items) {
-            watchProgress = data;
-            console.log(`Loaded watch progress: ${Object.keys(data.items).length} items`);
-        }
-    } catch (error) {
-        console.error('Failed to load watch progress:', error);
-    }
-}
-
-/**
- * Save watch progress to Telegram Saved Messages
- */
-async function saveWatchProgress() {
-    try {
-        const dataJson = JSON.stringify(watchProgress);
-        await invoke('save_watch_progress', { data: dataJson });
-        console.log('Watch progress saved to Telegram');
-    } catch (error) {
-        console.error('Failed to save watch progress:', error);
-    }
-}
-
-/**
- * Update progress for a specific video
- */
-function updateVideoProgress(messageId, position, duration, fileName) {
-    if (!messageId || !duration || duration <= 0) return;
-
-    // Only save if watched more than 10 seconds and less than 95% complete
-    const percentComplete = (position / duration) * 100;
-    if (position < 10) return;
-
-    // If 95%+ complete, remove from continue watching (finished)
-    if (percentComplete >= 95) {
-        delete watchProgress.items[String(messageId)];
+function navigateTo(view) {
+    currentView = view;
+    const labels = { home: 'Library', search: 'Search', sources: 'Sources', settings: 'Settings' };
+    document.getElementById('current-view-label').textContent = labels[view];
+    elements.sidebarItems.forEach(item => {
+        const active = item.dataset.view === view;
+        item.classList.toggle('active', active);
+        if (active) item.setAttribute('aria-current', 'page');
+        else item.removeAttribute('aria-current');
+    });
+    elements.settingsBtn.classList.toggle('active', view === 'settings');
+    if (view === 'settings') elements.settingsBtn.setAttribute('aria-current', 'page');
+    else elements.settingsBtn.removeAttribute('aria-current');
+    elements.searchView.style.display = view === 'search' ? 'block' : 'none';
+    elements.sourcesView.style.display = view === 'sources' ? 'block' : 'none';
+    elements.settingsView.style.display = view === 'settings' ? 'block' : 'none';
+    refreshHomeVisibility();
+    document.getElementById('main-content').scrollTop = 0;
+    if (view === 'home') {
+        renderContinueWatching();
+        startHeroRotation();
     } else {
-        watchProgress.items[String(messageId)] = {
-            position: position,
-            duration: duration,
-            file_name: fileName || '',
-            last_watched: Math.floor(Date.now() / 1000)
-        };
+        stopHeroRotation();
+        document.getElementById('hero-video')?.pause();
+    }
+    if (view === 'search') {
+        elements.searchInput.focus();
+        const query = elements.searchInput.value.trim().toLowerCase();
+        const files = query ? mediaFiles.filter(file => file.file_name.toLowerCase().includes(query)) : mediaFiles;
+        renderSearchGrid(files, query ? `Results for “${elements.searchInput.value.trim()}”` : 'In your library');
+    }
+    if (view === 'sources') renderSourcesPage();
+    if (view === 'settings') {
+        refreshDownloadsPanel();
+        refreshStorageAnalytics();
     }
 }
 
-/**
- * Get saved position for a video (for resume)
- */
-function getSavedPosition(messageId) {
-    const item = watchProgress.items[String(messageId)];
-    return item ? item.position : 0;
-}
-
-/**
- * Start tracking playback progress
- */
-function startProgressTracking() {
-    const video = elements.videoPlayer;
-
-    // Track progress on timeupdate (in-memory only)
-    video.addEventListener('timeupdate', onTimeUpdate);
-
-    // Save on pause
-    video.addEventListener('pause', onVideoPause);
-
-    // Periodic auto-save every 30 seconds to prevent data loss on crash
-    progressSaveTimer = setInterval(() => {
-        if (currentMessageId && video.currentTime > 0 && video.duration > 0) {
-            updateVideoProgress(currentMessageId, video.currentTime, video.duration, currentFileName);
-            saveWatchProgress();
-        }
-    }, 30000);
-    registerInterval(progressSaveTimer);
-}
-
-/**
- * Stop tracking playback progress
- */
-function stopProgressTracking() {
-    const video = elements.videoPlayer;
-    video.removeEventListener('timeupdate', onTimeUpdate);
-    video.removeEventListener('pause', onVideoPause);
-
-    if (progressSaveTimer) {
-        clearTrackedInterval(progressSaveTimer);
-        progressSaveTimer = null;
-    }
-
-    // Final save on stop
-    if (currentMessageId && video.currentTime > 0) {
-        saveWatchProgress();
-    }
-}
-
-function onTimeUpdate() {
-    // Update progress in memory (lightweight, no save yet)
-    const video = elements.videoPlayer;
-    if (currentMessageId && video.duration > 0) {
-        updateVideoProgress(currentMessageId, video.currentTime, video.duration, currentFileName);
-    }
-}
-
-function onVideoPause() {
-    // Save progress when user pauses
-    if (currentMessageId && elements.videoPlayer.currentTime > 0) {
-        saveWatchProgress();
-    }
-}
-
-/**
- * Render Continue Watching row
- */
-async function renderContinueWatching() {
-    const items = Object.entries(watchProgress.items)
-        .map(([id, data]) => ({ messageId: parseInt(id), ...data }))
-        .sort((a, b) => b.last_watched - a.last_watched)
-        .slice(0, 10); // Max 10 items in row
-
-    if (items.length === 0) {
-        elements.continueWatchingSection.style.display = 'none';
-        return;
-    }
-
-    elements.continueWatchingSection.style.display = 'block';
-
-    // Render cards
-    elements.continueWatchingRow.innerHTML = items.map(item => {
-        const percent = Math.min(100, Math.round((item.position / item.duration) * 100));
-        const remainingMinutes = Math.ceil((item.duration - item.position) / 60);
-        const { title } = extractMovieTitle(item.file_name);
-
-        return `
-            <div class="continue-card" 
-                 data-message-id="${item.messageId}" 
-                 data-file-name="${escapeHtml(item.file_name)}"
-                 data-resume-position="${item.position}">
-                <div class="continue-card__placeholder">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                        <rect x="2" y="4" width="20" height="16" rx="2"/>
-                        <path d="M2 8h20M2 12h20M7 4v16"/>
-                    </svg>
-                </div>
-                <div class="continue-card__gradient"></div>
-                <div class="continue-card__info">
-                    <h4 class="continue-card__title">${escapeHtml(title)}</h4>
-                    <span class="continue-card__time">${remainingMinutes} min remaining</span>
-                    <div class="continue-card__progress">
-                        <div class="continue-card__progress-bar" style="width: ${percent}%"></div>
-                    </div>
-                </div>
-                <div class="continue-card__play">
-                    <div class="continue-card__play-icon">
-                        <svg viewBox="0 0 24 24" fill="currentColor">
-                            <path d="M8 5v14l11-7z"/>
-                        </svg>
-                    </div>
-                </div>
-            </div>
-        `;
-    }).join('');
-
-    // Load thumbnails/posters for continue watching items
-    for (const item of items) {
-        const card = elements.continueWatchingRow.querySelector(`[data-message-id="${item.messageId}"]`);
-        if (!card) continue;
-
-        // Try to find file in mediaFiles for thumbnail
-        const file = mediaFiles.find(f => f.message_id === item.messageId);
-        const movieData = await searchMovieInfo(item.file_name);
-        const posterUrl = file ? getPosterUrl(movieData, file) : (movieData?.Poster !== 'N/A' ? movieData?.Poster : null);
-        const thumbUrl = file?.has_thumb ?
-            buildBackendUrl(`/thumb/${file.message_id}`, { source: file.sourceId && file.sourceId !== 'me' ? file.sourceId : null })
-            : null;
-
-        if (posterUrl) {
-            const placeholder = card.querySelector('.continue-card__placeholder');
-            if (placeholder) {
-                const img = document.createElement('img');
-                img.className = 'continue-card__poster';
-                img.src = posterUrl;
-                img.alt = movieData?.Title || item.file_name;
-                img.loading = 'lazy';
-                img.onerror = () => {
-                    img.onerror = null;
-                    // Fallback to Telegram thumbnail
-                    if (thumbUrl && img.src !== thumbUrl) {
-                        img.src = thumbUrl;
-                    } else {
-                        img.style.display = 'none';
-                    }
-                };
-                placeholder.replaceWith(img);
-            }
-        }
-    }
-}
-
-/**
- * Format remaining time
- */
-function formatRemainingTime(seconds) {
-    const mins = Math.ceil(seconds / 60);
-    if (mins >= 60) {
-        const hours = Math.floor(mins / 60);
-        const remainMins = mins % 60;
-        return `${hours}h ${remainMins}m remaining`;
-    }
-    return `${mins} min remaining`;
-}
+function switchToSettingsView() { navigateTo('settings'); }
 
 // ===========================================
 // SOURCE MANAGEMENT
@@ -861,7 +833,6 @@ async function loadSources() {
             sourcesConfig = config;
             activeSourceId = config.active_source_id || 'me';
             console.log(`Loaded ${sourcesConfig.sources.length} sources`);
-            updateSourceDropdown();
         }
     } catch (error) {
         console.error('Failed to load sources:', error);
@@ -895,38 +866,6 @@ async function saveSources() {
     } catch (error) {
         console.error('Failed to save sources:', error);
     }
-}
-
-/**
- * Update the source dropdown with all sources
- */
-function updateSourceDropdown() {
-    if (!elements.sourceSelect) return;
-
-    elements.sourceSelect.innerHTML = sourcesConfig.sources.map(source =>
-        `<option value="${source.id}" ${source.id === activeSourceId ? 'selected' : ''}>
-            ${escapeHtml(source.name)}
-        </option>`
-    ).join('');
-}
-
-/**
- * Handle source selection change
- */
-async function onSourceChange(sourceId) {
-    activeSourceId = sourceId;
-    sourcesConfig.active_source_id = sourceId;
-
-    // Cancel any in-progress background crawl before reloading
-    backgroundLoadAbort = true;
-
-    // Reset media and reload
-    mediaFiles = [];
-    lastMessageId = 0;
-    hasMoreFiles = true;
-
-    await loadAllMedia();
-    saveSources();
 }
 
 // ===========================================
@@ -1149,6 +1088,8 @@ function openAddSourceModal() {
     elements.sourceSearchInput.value = '';
     elements.sourceSearchResults.innerHTML = '';
     renderCurrentSourcesList();
+    focusDialog(elements.addSourceModal.querySelector('[role="dialog"]'), closeAddSourceModal);
+    elements.sourceSearchInput.focus();
 }
 
 /**
@@ -1156,6 +1097,7 @@ function openAddSourceModal() {
  */
 function closeAddSourceModal() {
     elements.addSourceModal.style.display = 'none';
+    releaseDialog(elements.addSourceModal.querySelector('[role="dialog"]'));
 }
 
 /**
@@ -1229,7 +1171,6 @@ function removeSource(sourceId) {
     }
 
     saveSources();
-    updateSourceDropdown();
     renderCurrentSourcesList();
 }
 
@@ -1336,7 +1277,7 @@ function renderSourcesPage() {
                     </svg>
                 </div>
                 <div class="sources-info-banner__text">
-                    <strong>Add more sources!</strong>
+                    <strong>Room for more.</strong>
                     <span>Search for Telegram groups, channels, or contacts with movies below to add them as media sources.</span>
                 </div>
             </div>
@@ -1345,7 +1286,7 @@ function renderSourcesPage() {
 
     // Show all sources
     html += sources.map(source => `
-        <div class="source-card" data-source-id="${source.id}" data-source-name="${escapeHtml(source.name)}">
+        <div class="source-card" role="button" tabindex="0" aria-label="Browse ${escapeAttr(source.name)}" data-source-id="${source.id}" data-source-name="${escapeAttr(source.name)}">
             <div class="source-card__gradient"></div>
             <div class="source-card__content">
                 <div class="source-card__icon">
@@ -1461,7 +1402,7 @@ async function browseSourceMovies(sourceId, sourceName) {
             card.dataset.thumbUrl = thumbUrl;
             card.innerHTML = `
                 ${posterUrl ?
-                    `<img class="movie-poster-card__image" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; var t=this.parentElement.dataset.thumbUrl; if(t&&this.src!==t){this.src=t;}else{this.parentElement.classList.add('poster-error');}">` :
+                    `<img class="movie-poster-card__image" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy"${posterFallbackAttrs(thumbUrl)}>` :
                     `<div class="movie-poster-card__placeholder">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                             <rect x="2" y="4" width="20" height="16" rx="2"/>
@@ -1626,16 +1567,18 @@ async function renderHeroBanner() {
     // Pick first movie as featured (or random from first 5)
     const featuredFile = mediaFiles[0];
     featuredMovieId = featuredFile.message_id;
+    featuredMovieData = { file: featuredFile, omdb: null };
 
     const { title } = extractMovieTitle(featuredFile.file_name);
 
     // Update hero content
     if (elements.heroTitle) elements.heroTitle.textContent = title;
-    if (elements.heroDescription) elements.heroDescription.textContent = 'Loading movie info...';
+    if (elements.heroDescription) elements.heroDescription.textContent = 'From your personal collection. Ready to watch.';
     if (elements.heroGenres) elements.heroGenres.innerHTML = '';
 
     // Fetch movie data via IMDb Rust backend
     const movieData = await searchMovieInfo(featuredFile.file_name);
+    if (featuredMovieId !== featuredFile.message_id) return;
     featuredMovieData = { file: featuredFile, omdb: movieData };
 
     if (movieData) {
@@ -1646,7 +1589,7 @@ async function renderHeroBanner() {
         if (movieData.Year) meta.push(movieData.Year);
         if (movieData.Rated) meta.push(movieData.Rated);
         if (movieData.Runtime) meta.push(movieData.Runtime);
-        if (elements.heroMeta) elements.heroMeta.innerHTML = `<span class="hero-badge">HD</span> ${meta.join(' • ')}`;
+        if (elements.heroMeta) elements.heroMeta.innerHTML = `<span class="hero-badge">${escapeHtml(detectQuality(featuredFile.file_name, featuredFile.height).join(' / ') || 'VIDEO')}</span> ${meta.map(escapeHtml).join(' · ')}`;
 
         // Genres
         if (movieData.Genre && elements.heroGenres) {
@@ -1677,10 +1620,12 @@ async function renderHeroThumbnails() {
     const thumbMovies = mediaFiles.slice(0, 6);
 
     elements.heroThumbnails.innerHTML = thumbMovies.map((file, idx) => `
-        <div class="hero-thumb ${idx === 0 ? 'active' : ''}" 
-             data-message-id="${file.message_id}" 
-             data-file-name="${escapeHtml(file.file_name)}">
-        </div>
+        <button type="button" class="hero-thumb ${idx === 0 ? 'active' : ''}"
+             aria-label="Feature ${escapeAttr(extractMovieTitle(file.file_name).title)}"
+             aria-pressed="${idx === 0}"
+             data-message-id="${file.message_id}"
+             data-file-name="${escapeAttr(file.file_name)}">
+        </button>
     `).join('');
 
     // Load posters async
@@ -1697,7 +1642,9 @@ async function renderHeroThumbnails() {
  */
 function startHeroRotation() {
     stopHeroRotation();
+    if (currentView !== 'home' || reducedMotion.matches || mediaFiles.length < 2) return;
     heroRotationInterval = setInterval(() => {
+        if (document.hidden || elements.heroBanner.matches(':hover, :focus-within') || document.getElementById('detail-modal').style.display === 'flex') return;
         if (!elements.heroThumbnails) return;
 
         const thumbs = Array.from(elements.heroThumbnails.querySelectorAll('.hero-thumb'));
@@ -1767,17 +1714,25 @@ async function selectHeroMovie(messageId, fileName) {
     // Update active state
     if (elements.heroThumbnails) {
         elements.heroThumbnails.querySelectorAll('.hero-thumb').forEach(t => {
-            t.classList.toggle('active', parseInt(t.dataset.messageId) === messageId);
+            const active = parseInt(t.dataset.messageId) === messageId;
+            t.classList.toggle('active', active);
+            t.setAttribute('aria-pressed', String(active));
         });
     }
 
     featuredMovieId = messageId;
+    featuredMovieData = { file: mediaFiles.find(f => f.message_id === messageId), omdb: null };
     const { title } = extractMovieTitle(fileName);
 
     elements.heroTitle.textContent = title;
-    elements.heroDescription.textContent = 'Loading...';
+    elements.heroDescription.textContent = 'From your personal collection. Ready to watch.';
+    elements.heroGenres.innerHTML = '';
+    elements.heroMeta.innerHTML = '';
+    elements.heroBackdrop.style.backgroundImage = '';
+    setHeroTrailer([]);
 
     const movieData = await searchMovieInfo(fileName);
+    if (featuredMovieId !== messageId) return;
     const file = mediaFiles.find(f => f.message_id === messageId);
     featuredMovieData = { file, omdb: movieData };
 
@@ -1788,7 +1743,7 @@ async function selectHeroMovie(messageId, fileName) {
         if (movieData.Year) meta.push(movieData.Year);
         if (movieData.Rated) meta.push(movieData.Rated);
         if (movieData.Runtime) meta.push(movieData.Runtime);
-        elements.heroMeta.innerHTML = `<span class="hero-badge">HD</span> ${meta.join(' • ')}`;
+        elements.heroMeta.innerHTML = `<span class="hero-badge">${escapeHtml(detectQuality(fileName, file?.height).join(' / ') || 'VIDEO')}</span> ${meta.map(escapeHtml).join(' · ')}`;
 
         if (movieData.Genre) {
             elements.heroGenres.innerHTML = movieData.Genre.split(',').map(g =>
@@ -1859,6 +1814,7 @@ function setHeroTrailer(trailerStreams) {
     const heroVideo = document.getElementById('hero-video');
     if (!heroVideo) return;
 
+    if (reducedMotion.matches || currentView !== 'home') trailerStreams = [];
     // Prefer HLS HD, then any HLS, then MP4
     const stream = trailerStreams.find(t => t.definition === 'HD')
         ?? trailerStreams.find(t => t.mime_type?.includes('mpegURL') || t.url?.includes('.m3u8'))
@@ -1873,6 +1829,7 @@ function setHeroTrailer(trailerStreams) {
         );
     } else {
         if (_heroHls) { _heroHls.destroy(); _heroHls = null; }
+        heroVideo.pause();
         heroVideo.removeAttribute('src');
         heroVideo.classList.remove('loaded');
         heroBanner?.classList.remove('has-trailer');
@@ -1892,7 +1849,7 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
         return;
     }
 
-    detailModalFile = { messageId, fileName, sourceIdOverride };
+    const request = detailModalFile = { messageId, fileName, sourceIdOverride };
 
     // Reset state
     const detailTrailer = document.getElementById('detail-trailer');
@@ -1916,10 +1873,27 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
 
     modal.style.display = 'flex';
     document.body.style.overflow = 'hidden';
+    focusDialog(modal.querySelector('[role="dialog"]'), closeDetailModal);
+
+    // Resume position is independent of the metadata fetch, so show it first.
+    const resumeSource = resolveSourceId(messageId, sourceIdOverride);
+    detailResume = null;
+    try {
+        const resume = await invoke('get_resume_position', {
+            messageId,
+            sourceId: resumeSource !== 'me' ? resumeSource : null
+        });
+        if (detailModalFile !== request) return;
+        detailResume = resume;
+    } catch (error) {
+        console.warn('Resume position unavailable:', error);
+    }
+    updateDetailResumeUI();
 
     // Fetch movie data
     const file = mediaFiles.find(f => f.message_id === messageId);
     const movieData = await searchMovieInfo(fileName);
+    if (detailModalFile !== request) return;
 
     if (detailTitle) detailTitle.textContent = movieData?.Title || extractedTitle;
 
@@ -1971,7 +1945,7 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
         detailCastRow.innerHTML = movieData.FullCast.slice(0, 12).map(actor => `
             <div class="cast-card">
                 ${actor.headshot_url
-                    ? `<img class="cast-card__img" src="${actor.headshot_url}" alt="${escapeHtml(actor.name)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';">
+                    ? `<img class="cast-card__img" src="${actor.headshot_url}" alt="${escapeHtml(actor.name)}" loading="lazy" data-fallback-hide="true">
                        <div class="cast-card__placeholder" style="display:none;">${escapeHtml(actor.name.charAt(0))}</div>`
                     : `<div class="cast-card__placeholder">${escapeHtml(actor.name.charAt(0))}</div>`
                 }
@@ -1983,11 +1957,28 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
     }
 }
 
+/** Reflect the saved position in the detail modal's buttons. */
+function updateDetailResumeUI() {
+    const playBtn = document.getElementById('detail-play-btn');
+    const restartBtn = document.getElementById('detail-restart-btn');
+    const secs = detailResume?.position_secs || 0;
+
+    if (playBtn) {
+        const label = secs > 0 ? `Resume ${formatClock(secs)}` : 'Watch Now';
+        playBtn.innerHTML = `
+            <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><path d="M8 5v14l11-7z"/></svg>
+            ${label}`;
+    }
+    if (restartBtn) restartBtn.style.display = secs > 0 ? 'inline-flex' : 'none';
+}
+
 function closeDetailModal() {
     const modal = document.getElementById('detail-modal');
     if (!modal) return;
     modal.style.display = 'none';
+    releaseDialog(modal.querySelector('[role="dialog"]'));
     document.body.style.overflow = '';
+    detailResume = null;
 
     // Stop trailer and destroy HLS
     const detailTrailer = document.getElementById('detail-trailer');
@@ -2007,6 +1998,16 @@ function closeDetailModal() {
 
 let qrLoginTimer = null;
 let qrLoginGeneration = 0;
+let qrCountdownTimer = null;
+let qrToken = null;
+let qrExpiresAt = 0;
+let qrFailures = 0;
+
+// Telegram QR tokens live ~30s, so poll well inside that window. Polling much
+// faster only earns FLOOD_WAIT, which is fatal if the loop gives up on it.
+const QR_POLL_MS = 2500;
+const QR_MAX_BACKOFF_MS = 15000;
+const QR_MAX_FAILURES = 8;
 
 function stopQrLogin() {
     qrLoginGeneration++;
@@ -2014,6 +2015,33 @@ function stopQrLogin() {
         clearTimeout(qrLoginTimer);
         qrLoginTimer = null;
     }
+    if (qrCountdownTimer) {
+        clearInterval(qrCountdownTimer);
+        qrCountdownTimer = null;
+    }
+    qrToken = null;
+    qrExpiresAt = 0;
+}
+
+/**
+ * Count down the current QR's lifetime so an expiring code is visible rather
+ * than silently dead, and flag the expired state so the user knows to rescan.
+ */
+function startQrCountdown() {
+    if (qrCountdownTimer) clearInterval(qrCountdownTimer);
+    if (!qrExpiresAt || !elements.qrCountdown) return;
+
+    const tick = () => {
+        if (!elements.qrCountdown) return;
+        const left = Math.max(0, Math.round((qrExpiresAt - Date.now()) / 1000));
+        elements.qrCountdown.textContent = left > 0
+            ? `Code refreshes in ${left}s`
+            : 'Code expired — generating a new one…';
+        elements.qrCode.classList.toggle('qr-code--expired', left === 0);
+    };
+
+    tick();
+    qrCountdownTimer = setInterval(tick, 500);
 }
 
 async function refreshOfflineFiles() {
@@ -2070,25 +2098,39 @@ async function importSourcePack(file) {
         }
     }
     await saveSources();
-    updateSourceDropdown();
     await loadAllMedia();
     return added;
 }
 
-function startLiveLibrarySync() {
-    if (liveSyncTimer) clearInterval(liveSyncTimer);
-    liveSyncTimer = setInterval(async () => {
-        if (document.hidden || isLoading || !sourcesConfig.sources?.length) return;
-        const updates = await Promise.allSettled(sourcesConfig.sources.map(async source => {
-            const files = await fetchSourcePage(source.id, 0, PAGE_SIZE);
-            files.forEach(file => file.sourceId = source.id);
-            return files;
-        }));
-        const fresh = updates.filter(result => result.status === 'fulfilled').flatMap(result => result.value);
+/**
+ * Listen for Telegram's own push updates. This replaced a 20s poll that
+ * re-listed every source forever, whether or not anything had changed.
+ */
+async function startLiveLibrarySync() {
+    if (liveSyncUnlisten) return;
+
+    const unlisten = await listen('new-media', ({ payload }) => {
+        const { sourceId, file } = payload;
+
+        // Ignore chats the user hasn't added as a source.
+        const known = sourcesConfig.sources?.some(source => source.id === sourceId);
+        if (!known) return;
+
+        file.sourceId = sourceId;
         const before = mediaFiles.length;
-        scheduleGridUpdate(fresh);
+        scheduleGridUpdate([file]);
         if (mediaFiles.length > before) renderHeroBanner();
-    }, 20000);
+    });
+
+    // A concurrent call may have won the race while we were awaiting.
+    if (liveSyncUnlisten) unlisten();
+    else liveSyncUnlisten = unlisten;
+}
+
+async function stopLiveLibrarySync() {
+    if (!liveSyncUnlisten) return;
+    await liveSyncUnlisten();
+    liveSyncUnlisten = null;
 }
 
 function showAuthStep(step) {
@@ -2129,7 +2171,10 @@ async function beginQrLogin() {
     const generation = qrLoginGeneration;
     showAuthStep('qr');
     elements.qrCode.innerHTML = '';
+    elements.qrCode.classList.remove('qr-code--expired');
+    if (elements.qrCountdown) elements.qrCountdown.textContent = '';
     elements.qrStatus.textContent = 'Creating a secure QR code...';
+    qrFailures = 0;
     setLoading(true);
 
     const poll = async () => {
@@ -2138,6 +2183,7 @@ async function beginQrLogin() {
             const result = await invoke('start_qr_login');
             if (generation !== qrLoginGeneration) return;
             setLoading(false);
+
             if (result.success && result.step === 'ready') {
                 stopQrLogin();
                 await onAuthReady();
@@ -2148,15 +2194,36 @@ async function beginQrLogin() {
                 elements.qrStatus.textContent = 'QR login failed. Try again or use your phone number.';
                 return;
             }
-            if (result.qr_svg) {
+
+            qrFailures = 0;
+            // Telegram returns the same token until it expires, so only repaint
+            // when the code actually rotates — otherwise the QR flickers on
+            // every poll and any pending scan animation resets.
+            const token = result.token || result.qr_svg;
+            if (result.qr_svg && token !== qrToken) {
+                qrToken = token;
+                qrExpiresAt = result.expires ? result.expires * 1000 : 0;
                 elements.qrCode.innerHTML = result.qr_svg;
+                elements.qrCode.classList.remove('qr-code--expired');
+                startQrCountdown();
                 elements.qrStatus.textContent = 'Waiting for you to scan and approve...';
             }
-            qrLoginTimer = setTimeout(poll, 2000);
+            qrLoginTimer = setTimeout(poll, QR_POLL_MS);
         } catch (error) {
+            if (generation !== qrLoginGeneration) return;
             setLoading(false);
-            showError(error || 'Connection error');
-            elements.qrStatus.textContent = 'Could not connect. Try again or use your phone number.';
+            qrFailures++;
+            // Never abandon the loop on a transient error: a flood wait or a
+            // dropped connection used to strand the user on a stale QR with no
+            // way forward but restarting the app.
+            if (qrFailures >= QR_MAX_FAILURES) {
+                showError(error || 'Connection error');
+                elements.qrStatus.textContent = 'Lost connection to Telegram. Try again or use your phone number.';
+                return;
+            }
+            elements.qrStatus.textContent = `Reconnecting to Telegram... (attempt ${qrFailures})`;
+            const delay = Math.min(QR_MAX_BACKOFF_MS, QR_POLL_MS * 2 ** (qrFailures - 1));
+            qrLoginTimer = setTimeout(poll, delay);
         }
     };
     await poll();
@@ -2234,10 +2301,16 @@ async function submitPassword() {
 
 async function logout() {
     try {
+        // Tear down everything that would otherwise keep running behind the
+        // auth screen: the Telegram push listener, the hero rotation timer and
+        // any other tracked interval.
+        await stopLiveLibrarySync();
+        stopHeroRotation();
+        cleanupIntervals();
+        stopQrLogin();
+
         await invoke('logout');
         mediaFiles = [];
-        lastMessageId = 0;
-        hasMoreFiles = true;
         activeSourceId = 'me';
         sourcesConfig = { version: 1, sources: [{ id: 'me', source_type: 'saved', name: 'Saved Messages', is_default: true }], active_source_id: 'me' };
         if (elements.movieGrid) elements.movieGrid.innerHTML = '';
@@ -2282,6 +2355,10 @@ async function onAuthReady() {
     // Load sources from Telegram
     await loadSources();
 
+    // Saved playback positions feed the card progress bars and the
+    // Continue Watching rail, so load them before the first grid render.
+    await loadResumeEntries();
+
     // Load media files from ALL sources combined
     await loadAllMedia();
 
@@ -2292,7 +2369,10 @@ async function onAuthReady() {
         setTimeout(() => { appSkeleton.style.display = 'none'; appSkeleton.style.opacity = ''; }, 320);
     }
     elements.mainScreen.style.display = 'flex';
+    elements.statusIndicator.style.display = '';
+    navigateTo('home');
 
+    await renderContinueWatching(false);
     await refreshStorageAnalytics();
     startLiveLibrarySync();
     loadUserProfile();
@@ -2322,6 +2402,9 @@ async function loadUserProfile() {
                 elements.sidebarUserInitials.textContent = initials;
             }
 
+            const sidebarName = document.getElementById('sidebar-user-name');
+            if (sidebarName) sidebarName.textContent = firstName + (lastName ? ' ' + lastName : '');
+
             // Update settings page user info
             if (elements.settingsUserAvatar) {
                 elements.settingsUserAvatar.textContent = initials;
@@ -2337,88 +2420,40 @@ async function loadUserProfile() {
     }
 }
 
-// ===========================================
-// MEDIA FILES
-// ===========================================
-
-async function loadMediaFiles(append = false) {
-    if (isLoading) return;
-    if (append && !hasMoreFiles) return;
-
-    isLoading = true;
-    elements.loadingMore.style.display = 'flex';
-
-    const BATCH_SIZE = 50;
-
-    try {
-        const offsetId = append ? lastMessageId : 0;
-        let files = [];
-
-        if (activeSourceId === 'me') {
-            files = await invoke('list_media', {
-                offsetId: offsetId,
-                limit: BATCH_SIZE
-            });
-        } else {
-            // Load from specific source
-            files = await invoke('list_media_from_source', {
-                sourceId: activeSourceId,
-                offsetId: offsetId,
-                limit: BATCH_SIZE
-            });
-        }
-
-        if (append) {
-            mediaFiles = [...mediaFiles, ...files];
-        } else {
-            mediaFiles = files;
-        }
-
-        if (files.length > 0) {
-            lastMessageId = files[files.length - 1].message_id;
-            hasMoreFiles = true;
-        } else {
-            hasMoreFiles = false;
-        }
-
-        if (files.length < BATCH_SIZE) {
-            hasMoreFiles = false;
-        }
-
-        renderMovieGrid();
-        if (!append) renderHeroBanner();
-
-    } catch (error) {
-        console.error('Load error:', error);
-        hasMoreFiles = false;
-    }
-
-    isLoading = false;
-    elements.loadingMore.style.display = 'none';
-}
-
+/**
+ * Search every configured source on Telegram's servers, not just the pages
+ * already loaded into `mediaFiles`.
+ */
 async function searchFiles(query) {
-    if (!query.trim()) {
-        renderMovieGrid();
-        return;
+    // One account-wide search covers every chat, including ones not added as a
+    // source, and avoids firing one request per source.
+    try {
+        const files = await invoke('search_all_media', { query, limit: 100 });
+        return (files || []).map(file => ({
+            ...file,
+            sourceId: file.source_id || 'me'
+        }));
+    } catch (error) {
+        console.warn('Account-wide search failed, falling back to per-source:', error);
     }
 
-    isLoading = true;
-    elements.loadingMore.style.display = 'flex';
+    const sources = sourcesConfig.sources?.length
+        ? sourcesConfig.sources.map(source => source.id)
+        : ['me'];
 
-    try {
+    const results = await Promise.allSettled(sources.map(async sourceId => {
         const files = await invoke('search_media', {
-            query: query,
+            query,
+            sourceId: sourceId === 'me' ? null : sourceId,
             limit: 100
         });
-        mediaFiles = files;
-        renderMovieGrid();
-    } catch (error) {
-        console.error('Search error:', error);
-    }
+        files.forEach(file => file.sourceId = sourceId);
+        return files;
+    }));
 
-    isLoading = false;
-    elements.loadingMore.style.display = 'none';
+    return results
+        .filter(result => result.status === 'fulfilled')
+        .flatMap(result => result.value);
 }
 
 // ... Sorting functions remain same
@@ -2427,1321 +2462,35 @@ async function searchFiles(query) {
 // PLAYER SCREEN
 // ===========================================
 
-async function openPlayerScreen(messageId, fileName, sourceIdOverride = null) {
+async function openPlayerScreen(messageId, fileName, sourceIdOverride = null, startSeconds = 0) {
     currentMessageId = messageId;
     currentFileName = fileName;
 
-    const mediaFile = mediaFiles.find(file => file.message_id === messageId);
-    const sourceId = sourceIdOverride && sourceIdOverride !== 'me'
-        ? sourceIdOverride
-        : (activeSourceId && activeSourceId !== 'me'
-            ? activeSourceId
-            : (mediaFile?.sourceId && mediaFile.sourceId !== 'me' ? mediaFile.sourceId : null));
-    currentStreamUrl = buildStreamUrl(messageId, sourceId);
-    currentPlayerFile = { messageId, fileName, sourceId, streamUrl: currentStreamUrl };
+    const sourceId = resolveSourceId(messageId, sourceIdOverride);
+    currentStreamUrl = buildStreamUrl(messageId, sourceId === 'me' ? null : sourceId);
 
-    try {
-        await invoke('vlc_ensure_installed');
-        await invoke('open_in_player', { player: 'vlc', url: currentStreamUrl });
-    } catch (error) {
-        console.error('[Player] Could not launch VLC:', error);
-        alert(`VLC could not be opened.\n\n${error}`);
-    }
-    return;
-
-    // Debug: Log what we're working with
-    console.log('[Player] Opening file:', {
-        messageId,
-        fileName,
-        sourceIdOverride,
-        activeSourceId,
-        mediaFilesCount: mediaFiles.length
-    });
-
-    // Add source param if we know the source
-    // Priority: sourceIdOverride > activeSourceId > file.sourceId
-    let finalSourceId = null;
-    let file = null;
-
-    if (sourceIdOverride && sourceIdOverride !== 'me') {
-        finalSourceId = sourceIdOverride;
-        console.log('[Player] Using sourceIdOverride:', sourceIdOverride);
-    } else if (activeSourceId && activeSourceId !== 'me') {
-        finalSourceId = activeSourceId;
-        console.log('[Player] Using activeSourceId:', activeSourceId);
-    } else {
-        // Try to find file to get sourceId
-        file = mediaFiles.find(f => f.message_id === messageId);
-        console.log('[Player] Found file in mediaFiles:', file);
-
-        if (file && file.sourceId && file.sourceId !== 'me') {
-            finalSourceId = file.sourceId;
-            console.log('[Player] Using file.sourceId:', file.sourceId);
-        } else if (file) {
-            console.log('[Player] File found but no sourceId or sourceId is "me"');
-        } else {
-            console.warn('[Player] File not found in mediaFiles array! Message ID:', messageId);
-        }
-    }
-
-    file = file || mediaFiles.find(f => f.message_id === messageId) || { message_id: messageId, file_name: fileName };
-    const offlineKey = `${finalSourceId || 'me'}:${messageId}`;
-    const offlineItem = offlineFiles.get(offlineKey);
-    const streamUrl = offlineItem?.local_path || buildStreamUrl(messageId, finalSourceId);
-    currentStreamUrl = streamUrl;
-    currentPlayerFile = { messageId, fileName, sourceId: finalSourceId, streamUrl, file, isOffline: Boolean(offlineItem) };
-
-    console.log('[Player] Final stream URL:', streamUrl);
-
-    const decision = offlineItem
-        ? { inApp: false, reason: 'Playing the downloaded copy with the local media engine.' }
-        : getPlaybackDecision(fileName, file?.mime_type);
-    if (decision.inApp) {
-        await playInApp(currentPlayerFile);
-    } else {
-        await openCurrentInExternalPlayer(decision.reason);
-    }
+    await openCurrentInExternalPlayer('', startSeconds);
 }
 
-function getPlaybackDecision(fileName, mimeType = '') {
-    const lowerName = (fileName || '').toLowerCase();
-    const extension = lowerName.split('.').pop() || '';
-    const video = elements.videoPlayer;
-    if (!video) {
-        return { inApp: false, reason: 'In-app player is unavailable.' };
-    }
-
-    // Try in-app player for all common formats.
-    // WebView2 (Windows/Chromium) supports many codecs including HEVC (with HEVC extension).
-    // Multi-audio is handled by our custom audio track picker.
-    // MKV can often play natively in WebView2.
-    const unsupportedExtensions = new Set(['avi', 'wmv', 'flv', 'rmvb', 'rm', 'vob']);
-
-    if (unsupportedExtensions.has(extension)) {
-        return { inApp: false, reason: 'This format cannot be played in-app. Please use VLC.' };
-    }
-
-    // For MP4, M4V, MOV, WebM, MKV, TS — try in-app with fallback
-    return { inApp: true, reason: 'Attempt in-app playback.' };
-}
-
-function getPlayableMimeCandidates(extension, mimeType = '') {
-    const candidates = [];
-    if (mimeType) candidates.push(mimeType);
-
-    switch (extension) {
-        case 'mp4':
-        case 'm4v':
-            candidates.push('video/mp4; codecs="avc1.42E01E, mp4a.40.2"', 'video/mp4');
-            break;
-        case 'mov':
-            candidates.push('video/quicktime', 'video/mp4');
-            break;
-        case 'webm':
-            candidates.push('video/webm; codecs="vp9, opus"', 'video/webm');
-            break;
-        case 'mp3':
-            candidates.push('audio/mpeg');
-            break;
-        case 'm4a':
-        case 'aac':
-            candidates.push('audio/mp4');
-            break;
-        case 'ogg':
-        case 'oga':
-            candidates.push('audio/ogg');
-            break;
-    }
-
-    return [...new Set(candidates.filter(Boolean))];
-}
-
-async function playInApp(playerFile) {
-    const video = elements.videoPlayer;
-    if (!video) {
-        await openCurrentInExternalPlayer('In-app player is unavailable.');
-        return;
-    }
-
-    // Show player screen
-    if (elements.mainScreen) elements.mainScreen.style.display = 'none';
-    if (elements.authScreen) elements.authScreen.style.display = 'none';
-    if (elements.playerScreen) elements.playerScreen.style.display = 'flex';
-    if (elements.playerTitle) elements.playerTitle.textContent = playerFile.fileName;
-    if (elements.playerError) elements.playerError.style.display = 'none';
-    if (elements.playerLoading) elements.playerLoading.classList.add('is-visible');
-
-    // Reset player UI
-    updatePlayPauseIcon(false);
-    playerState.isPlaying = false;
-    playerState.currentTime = 0;
-    playerState.duration = 0;
-    playerState.buffered = 0;
-    playerState.volume = parseFloat(localStorage.getItem('mirai_volume') || '1');
-    playerState.muted = localStorage.getItem('mirai_muted') === 'true';
-    playerState.playbackRate = 1;
-    updatePlayerUI();
-
-    stopProgressTracking();
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
-
-    // Cleanup old HLS instance if any
-    if (playerState.hls) {
-        playerState.hls.destroy();
-        playerState.hls = null;
-    }
-
-    // Remove old cues/subtitle tracks
-    clearAllTracks(video);
-    playerState.loadAbort?.abort();
-    playerState.loadAbort = new AbortController();
-    const loadSignal = playerState.loadAbort.signal;
-
-    if (await startEmbeddedVlc(playerFile)) {
-        return;
-    }
-
-    // Apply saved volume
-    video.volume = playerState.volume;
-    video.muted = playerState.muted;
-    updateVolumeIcon();
-
-    // Set playback rate
-    video.playbackRate = playerState.playbackRate;
-
-    startProgressTracking();
-
-    const savedPosition = getSavedPosition(playerFile.messageId);
-    const onLoadedMetadata = () => {
-        if (savedPosition > 5 && savedPosition < video.duration - 5) {
-            video.currentTime = savedPosition;
-        }
-        setupInAppAudioTracks(video);
-        setupSubtitleMenu();
-    };
-    const onCanPlay = () => {
-        elements.playerLoading?.classList.remove('is-visible');
-        video.play().catch(error => {
-            console.warn('[Player] Autoplay failed:', error);
-        });
-    };
-    const onError = () => {
-        elements.playerLoading?.classList.remove('is-visible');
-        const detail = video.error?.message ? ` (${video.error.message})` : '';
-        showPlayerFallback(`This file could not be decoded by the built-in player${detail}. Try again or open it in VLC.`);
-    };
-
-    video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true, signal: loadSignal });
-    video.addEventListener('canplay', onCanPlay, { once: true, signal: loadSignal });
-    video.addEventListener('error', onError, { once: true, signal: loadSignal });
-    const isHls = /\.m3u8(?:$|[?#])/i.test(playerFile.streamUrl)
-        || /\.m3u8$/i.test(playerFile.fileName || '');
-    if (isHls && window.Hls?.isSupported()) {
-        const hls = new Hls({
-            enableWorker: true,
-            startLevel: -1,
-            capLevelToPlayerSize: true,
-            maxBufferLength: 60,
-            backBufferLength: 30,
-        });
-        playerState.hls = hls;
-        hls.attachMedia(video);
-        hls.on(Hls.Events.MEDIA_ATTACHED, () => hls.loadSource(playerFile.streamUrl));
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-            setupHlsAudioTracks(hls);
-            video.play().catch(() => {});
-        });
-        hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => setupHlsAudioTracks(hls));
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-            if (!data.fatal) return;
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-                hls.startLoad();
-            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-                hls.recoverMediaError();
-            } else {
-                hls.destroy();
-                playerState.hls = null;
-                onError();
-            }
-        });
-    } else {
-        video.src = playerFile.streamUrl;
-        video.load();
-    }
-}
-
-function getVlcSurfaceRect() {
-    const scale = window.devicePixelRatio || 1;
-    const topBar = document.querySelector('.player-top-bar');
-    const bottomBar = document.querySelector('.player-bottom-bar');
-    const top = Math.ceil(topBar?.getBoundingClientRect().bottom || 72);
-    const bottomTop = Math.floor(bottomBar?.getBoundingClientRect().top || (window.innerHeight - 112));
-    return [
-        0,
-        Math.round(top * scale),
-        Math.round(window.innerWidth * scale),
-        Math.max(1, Math.round((bottomTop - top) * scale)),
-    ];
-}
-
-async function startEmbeddedVlc(playerFile) {
-    try {
-        elements.playerLoading?.classList.add('is-visible');
-        const loadingText = elements.playerLoading?.querySelector('.player-loading__text');
-        if (loadingText) loadingText.textContent = 'Preparing VLC media engine...';
-        await invoke('vlc_ensure_installed');
-        if (loadingText) loadingText.textContent = 'Loading...';
-        await invoke('vlc_start', { url: playerFile.streamUrl, rect: getVlcSurfaceRect() });
-        playerState.engine = 'vlc';
-        elements.playerScreen?.classList.add('player-screen--vlc');
-        elements.videoPlayer.style.visibility = 'hidden';
-        await invoke('vlc_volume', { volume: Math.round(playerState.volume * 100) });
-        await invoke('vlc_mute', { muted: playerState.muted });
-
-        const savedPosition = getSavedPosition(playerFile.messageId);
-        if (savedPosition > 5) {
-            await invoke('vlc_seek', { milliseconds: Math.round(savedPosition * 1000) });
-        }
-
-        clearInterval(playerState.vlcPoll);
-        playerState.vlcPoll = setInterval(pollVlcStatus, 350);
-        window.addEventListener('resize', resizeEmbeddedVlc);
-        await pollVlcStatus();
-        return true;
-    } catch (error) {
-        console.warn('[Player] Embedded VLC unavailable, using WebView player:', error);
-        const loadingText = elements.playerLoading?.querySelector('.player-loading__text');
-        if (loadingText) loadingText.textContent = 'Loading...';
-        await invoke('vlc_stop').catch(() => {});
-        playerState.engine = 'web';
-        elements.playerScreen?.classList.remove('player-screen--vlc');
-        elements.videoPlayer.style.visibility = '';
-        return false;
-    }
-}
-
-async function pollVlcStatus() {
-    if (playerState.engine !== 'vlc') return;
-    try {
-        const status = await invoke('vlc_status');
-        playerState.isPlaying = status.playing;
-        playerState.currentTime = status.time / 1000;
-        playerState.duration = status.duration / 1000;
-        playerState.volume = status.volume / 100;
-        playerState.buffered = playerState.currentTime;
-        updatePlayPauseIcon(status.playing);
-        updateProgressBar();
-        updateBufferedBar();
-        updateTimeDisplay();
-        updateVlcAudioTracks(status.audioTracks, status.audioTrack);
-        elements.playerLoading?.classList.toggle('is-visible', status.duration <= 0);
-    } catch (error) {
-        console.warn('[Player] VLC status failed:', error);
-    }
-}
-
-function updateVlcAudioTracks(tracks, activeId) {
-    const signature = JSON.stringify(tracks);
-    if (signature === playerState.vlcTrackSignature && activeId === playerState.vlcAudioTrack) return;
-    playerState.vlcTrackSignature = signature;
-    playerState.vlcAudioTrack = activeId;
-    const list = document.getElementById('audio-track-list');
-    if (!list || !elements.audioTrackSelector) return;
-    list.innerHTML = '';
-    tracks.forEach((track, index) => {
-        const button = document.createElement('button');
-        button.className = 'player-menu__item' + (track.id === activeId ? ' active' : '');
-        button.textContent = track.name || `Track ${index + 1}`;
-        button.onclick = async () => {
-            await invoke('vlc_audio_track', { id: track.id });
-            playerState.vlcTrackSignature = '';
-            closeAllMenus();
-        };
-        list.appendChild(button);
-    });
-    elements.audioTrackSelector.style.display = tracks.length > 1 ? 'block' : 'none';
-}
-
-function resizeEmbeddedVlc() {
-    if (playerState.engine === 'vlc') {
-        invoke('vlc_resize', { rect: getVlcSurfaceRect() }).catch(() => {});
-    }
-}
-
-function setupHlsAudioTracks(hls) {
-    const audioTracks = hls.audioTracks;
-    const trackList = document.getElementById('audio-track-list');
-    const selector = elements.audioTrackSelector;
-
-    if (!audioTracks || audioTracks.length <= 1 || !trackList || !selector) {
-        if (selector) selector.style.display = 'none';
-        return;
-    }
-
-    trackList.innerHTML = '';
-    audioTracks.forEach((track, i) => {
-        const btn = document.createElement('button');
-        btn.className = 'player-menu__item' + (i === hls.audioTrack || (hls.audioTrack < 0 && track.default) ? ' active' : '');
-        btn.textContent = track.name || track.lang || `Track ${i + 1}`;
-        btn.onclick = () => {
-            hls.audioTrack = i;
-            trackList.querySelectorAll('.player-menu__item').forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
-            closeAllMenus();
-        };
-        trackList.appendChild(btn);
-    });
-
-    selector.style.display = 'block';
-}
-
-function setupInAppAudioTracks(video) {
-    const tracks = video?.audioTracks;
-    const trackList = document.getElementById('audio-track-list');
-    const selector = elements.audioTrackSelector;
-
-    if (!tracks || !trackList || !selector || tracks.length <= 1) {
-        if (selector) selector.style.display = 'none';
-        return;
-    }
-
-    // WebView2/Chromium exposes multiple audioTracks for MKV files but does
-    // not actually switch decoded audio when `enabled` is toggled, so a
-    // per-track picker here would look functional without working. Point
-    // people at VLC instead, which has its own demuxer and really does it.
-    trackList.innerHTML = '';
-    const notice = document.createElement('div');
-    notice.className = 'player-menu__item player-menu__item--notice';
-    notice.textContent = `This file has ${tracks.length} audio tracks. In-app switching isn't supported yet — open in VLC for full track support.`;
-    trackList.appendChild(notice);
-
-    const vlcBtn = document.createElement('button');
-    vlcBtn.className = 'player-menu__item';
-    vlcBtn.textContent = 'Open in VLC';
-    vlcBtn.onclick = () => openCurrentInExternalPlayer('Multiple audio tracks require VLC.');
-    trackList.appendChild(vlcBtn);
-
-    selector.style.display = 'block';
-}
-
-function clearAllTracks(video) {
-    // Remove subtitle tracks
-    const existingCues = video.querySelectorAll('track');
-    existingCues.forEach(t => t.remove());
-    // Clear HLS subtitle tracks from menu
-    const subtitleList = document.getElementById('subtitle-track-list');
-    if (subtitleList) subtitleList.innerHTML = '';
-}
-
-function showPlayerFallback(message) {
-    if (elements.playerErrorMessage) elements.playerErrorMessage.textContent = message;
-    if (elements.playerError) elements.playerError.style.display = 'flex';
-}
-
-async function openCurrentInExternalPlayer(reason = '') {
+/**
+ * Playback is always external (VLC). There is no in-app player: the embedded
+ * one was unreachable, since openPlayerScreen returned before ever calling it.
+ */
+async function openCurrentInExternalPlayer(reason = '', startSeconds = 0) {
     if (!currentStreamUrl) return;
 
     try {
-        console.log('[Player] Opening in VLC:', currentFileName, reason);
-        await invoke('open_in_player', { player: 'vlc', url: currentStreamUrl });
+        console.log('[Player] Opening in VLC:', currentFileName, reason, startSeconds || '');
+        await invoke('open_in_player', {
+            player: 'vlc',
+            url: currentStreamUrl,
+            startSeconds: startSeconds > 0 ? Math.floor(startSeconds) : null
+        });
         console.log('[Player] VLC launched successfully');
     } catch (e) {
         console.error('[Player] Failed to open VLC:', e);
         alert('VLC Media Player is not installed.\n\nPlease install VLC from: https://www.videolan.org/vlc/\n\nVLC is required for video playback with full codec support (HEVC, MKV, multi-audio, etc.)');
     }
-}
-
-function closePlayerScreen() {
-    const video = elements.videoPlayer;
-    stopProgressTracking();
-    clearInterval(playerState.vlcPoll);
-    playerState.vlcPoll = null;
-    window.removeEventListener('resize', resizeEmbeddedVlc);
-    if (playerState.engine === 'vlc') invoke('vlc_stop').catch(() => {});
-    playerState.engine = 'web';
-    elements.playerScreen?.classList.remove('player-screen--vlc');
-
-    // Cleanup HLS instance
-    if (playerState.hls) {
-        playerState.hls.destroy();
-        playerState.hls = null;
-    }
-
-    if (video) {
-        playerState.loadAbort?.abort();
-        playerState.loadAbort = null;
-        video.pause();
-        video.style.visibility = '';
-        video.removeAttribute('src');
-        video.load();
-    }
-    if (elements.playerScreen) elements.playerScreen.style.display = 'none';
-    if (elements.mainScreen) elements.mainScreen.style.display = 'flex';
-    if (elements.playerLoading) elements.playerLoading.classList.remove('is-visible');
-    if (elements.playerError) elements.playerError.style.display = 'none';
-    if (elements.audioTrackSelector) elements.audioTrackSelector.style.display = 'none';
-
-    // Exit fullscreen if active
-    if (document.fullscreenElement) {
-        document.exitFullscreen().catch(() => {});
-    }
-}
-
-// ===========================================
-// IN-APP VIDEO PLAYER CONTROLLER
-// ===========================================
-
-const playerState = {
-    isPlaying: false,
-    currentTime: 0,
-    duration: 0,
-    buffered: 0,
-    volume: 1,
-    muted: false,
-    playbackRate: 1,
-    hls: null,
-    controlsTimeout: null,
-    controlsVisible: true,
-    isSeeking: false,
-    isFullscreen: false,
-    subtitleMenuOpen: false,
-    audioMenuOpen: false,
-    speedMenuOpen: false,
-    externalSubtitles: [],
-    controlsInitialized: false,
-    loadAbort: null,
-    engine: 'web',
-    vlcPoll: null,
-    vlcTrackSignature: '',
-    vlcAudioTrack: -1,
-};
-
-function startPlayerControls() {
-    const video = elements.videoPlayer;
-    if (!video || playerState.controlsInitialized) return;
-    playerState.controlsInitialized = true;
-
-    // Video events
-    video.addEventListener('play', onPlayerPlay);
-    video.addEventListener('pause', onPlayerPause);
-    video.addEventListener('timeupdate', onPlayerTimeUpdate);
-    video.addEventListener('loadedmetadata', onPlayerMetadataLoaded);
-    video.addEventListener('durationchange', onPlayerDurationChange);
-    video.addEventListener('progress', onPlayerProgress);
-    video.addEventListener('volumechange', onPlayerVolumeChange);
-    video.addEventListener('waiting', onPlayerWaiting);
-    video.addEventListener('playing', onPlayerPlaying);
-    video.addEventListener('ended', onPlayerEnded);
-
-    // Click on video to toggle play/pause
-    video.addEventListener('click', togglePlayPause);
-    video.addEventListener('dblclick', toggleFullscreen);
-
-    // Controls visibility
-    const playerScreen = elements.playerScreen;
-    if (playerScreen) {
-        playerScreen.addEventListener('mousemove', showControls);
-        playerScreen.addEventListener('mouseleave', scheduleHideControls);
-        playerScreen.addEventListener('touchstart', showControls, { passive: true });
-    }
-
-    // Control buttons
-    document.getElementById('player-play-btn')?.addEventListener('click', togglePlayPause);
-    document.getElementById('player-back-btn')?.addEventListener('click', closePlayerScreen);
-    document.getElementById('player-skip-back')?.addEventListener('click', () => skip(-10));
-    document.getElementById('player-skip-forward')?.addEventListener('click', () => skip(10));
-    document.getElementById('player-volume-btn')?.addEventListener('click', toggleMute);
-    document.getElementById('player-volume-slider')?.addEventListener('input', onVolumeChange);
-    document.getElementById('player-fullscreen-btn')?.addEventListener('click', toggleFullscreen);
-    document.getElementById('player-pip-btn')?.addEventListener('click', togglePiP);
-    document.getElementById('player-external-btn')?.addEventListener('click', () => openCurrentInExternalPlayer('User requested external playback.'));
-    document.getElementById('player-retry-btn')?.addEventListener('click', () => {
-        if (currentPlayerFile) playInApp(currentPlayerFile);
-    });
-    document.getElementById('player-error-external-btn')?.addEventListener('click', () => openCurrentInExternalPlayer('In-app fallback selected.'));
-
-    // Progress bar
-    const progressContainer = document.getElementById('player-progress-container');
-    if (progressContainer) {
-        progressContainer.addEventListener('click', onProgressClick);
-        progressContainer.addEventListener('mousemove', onProgressHover);
-        progressContainer.addEventListener('mouseleave', onProgressLeave);
-        progressContainer.addEventListener('mousedown', onProgressMouseDown);
-    }
-
-    // Volume slider
-    const volumeSlider = document.getElementById('player-volume-slider');
-    if (volumeSlider) {
-        volumeSlider.value = playerState.volume;
-    }
-
-    // Menu toggles
-    document.getElementById('audio-track-btn')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        toggleMenu('audio');
-    });
-    document.getElementById('subtitle-btn')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        toggleMenu('subtitle');
-    });
-    document.getElementById('speed-btn')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        toggleMenu('speed');
-    });
-
-    // Speed menu items
-    document.querySelectorAll('#speed-track-list .player-menu__item').forEach(btn => {
-        btn.addEventListener('click', () => {
-            const speed = parseFloat(btn.dataset.speed);
-            setPlaybackRate(speed);
-            closeAllMenus();
-        });
-    });
-
-    // Close menus on outside click
-    document.addEventListener('click', onDocumentClick);
-
-    // Keyboard shortcuts
-    document.addEventListener('keydown', onPlayerKeydown);
-
-    // Fullscreen change
-    document.addEventListener('fullscreenchange', onFullscreenChange);
-
-    // Center play button
-    document.getElementById('player-center-play')?.addEventListener('click', togglePlayPause);
-}
-
-function stopPlayerControls() {
-    const video = elements.videoPlayer;
-    if (video) {
-        video.removeEventListener('play', onPlayerPlay);
-        video.removeEventListener('pause', onPlayerPause);
-        video.removeEventListener('timeupdate', onPlayerTimeUpdate);
-        video.removeEventListener('loadedmetadata', onPlayerMetadataLoaded);
-        video.removeEventListener('durationchange', onPlayerDurationChange);
-        video.removeEventListener('progress', onPlayerProgress);
-        video.removeEventListener('volumechange', onPlayerVolumeChange);
-        video.removeEventListener('waiting', onPlayerWaiting);
-        video.removeEventListener('playing', onPlayerPlaying);
-        video.removeEventListener('ended', onPlayerEnded);
-        video.removeEventListener('click', togglePlayPause);
-        video.removeEventListener('dblclick', toggleFullscreen);
-    }
-
-    const playerScreen = elements.playerScreen;
-    if (playerScreen) {
-        playerScreen.removeEventListener('mousemove', showControls);
-        playerScreen.removeEventListener('mouseleave', scheduleHideControls);
-        playerScreen.removeEventListener('touchstart', showControls);
-    }
-
-    clearTimeout(playerState.controlsTimeout);
-    document.removeEventListener('click', onDocumentClick);
-    document.removeEventListener('keydown', onPlayerKeydown);
-    document.removeEventListener('fullscreenchange', onFullscreenChange);
-}
-
-// ---- Playback Controls ----
-
-function togglePlayPause() {
-    if (playerState.engine === 'vlc') {
-        invoke(playerState.isPlaying ? 'vlc_pause' : 'vlc_play').catch(console.error);
-        return;
-    }
-    const video = elements.videoPlayer;
-    if (!video) return;
-    if (video.paused || video.ended) {
-        video.play().catch(() => {});
-    } else {
-        video.pause();
-    }
-}
-
-function onPlayerPlay() {
-    playerState.isPlaying = true;
-    updatePlayPauseIcon(true);
-    showControls();
-    scheduleHideControls();
-}
-
-function onPlayerPause() {
-    playerState.isPlaying = false;
-    updatePlayPauseIcon(false);
-    showControls();
-}
-
-function onPlayerEnded() {
-    playerState.isPlaying = false;
-    updatePlayPauseIcon(false);
-    showControls();
-}
-
-function updatePlayPauseIcon(playing) {
-    const playBtn = document.getElementById('player-play-btn');
-    const centerPlay = document.getElementById('player-center-play');
-    if (playBtn) {
-        playBtn.querySelector('.icon-play').style.display = playing ? 'none' : 'block';
-        playBtn.querySelector('.icon-pause').style.display = playing ? 'block' : 'none';
-    }
-    if (centerPlay) {
-        centerPlay.classList.toggle('visible', !playing);
-    }
-}
-
-function skip(seconds) {
-    if (playerState.engine === 'vlc') {
-        const target = Math.max(0, Math.min(playerState.duration, playerState.currentTime + seconds));
-        invoke('vlc_seek', { milliseconds: Math.round(target * 1000) }).catch(console.error);
-        showSkipIndicator(seconds > 0 ? `+${seconds}s` : `${seconds}s`);
-        return;
-    }
-    const video = elements.videoPlayer;
-    if (!video || !isFinite(video.duration)) return;
-    video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + seconds));
-    showSkipIndicator(seconds > 0 ? `+${seconds}s` : `${seconds}s`);
-}
-
-function showSkipIndicator(text) {
-    let indicator = document.getElementById('player-skip-indicator');
-    if (!indicator) {
-        indicator = document.createElement('div');
-        indicator.id = 'player-skip-indicator';
-        indicator.className = 'player-skip-indicator';
-        elements.playerScreen?.appendChild(indicator);
-    }
-    indicator.textContent = text;
-    indicator.classList.add('visible');
-    setTimeout(() => indicator.classList.remove('visible'), 600);
-}
-
-function setPlaybackRate(rate) {
-    const video = elements.videoPlayer;
-    if (!video) return;
-    playerState.playbackRate = rate;
-    if (playerState.engine === 'vlc') {
-        invoke('vlc_rate', { rate }).catch(console.error);
-    } else {
-        video.playbackRate = rate;
-    }
-
-    // Update speed menu active state
-    document.querySelectorAll('#speed-track-list .player-menu__item').forEach(btn => {
-        btn.classList.toggle('active', parseFloat(btn.dataset.speed) === rate);
-    });
-}
-
-// ---- Volume ----
-
-function toggleMute() {
-    const video = elements.videoPlayer;
-    if (!video) return;
-    if (playerState.engine === 'vlc') {
-        playerState.muted = !playerState.muted;
-        invoke('vlc_mute', { muted: playerState.muted }).catch(console.error);
-        updateVolumeIcon();
-        updateVolumeSlider();
-        return;
-    }
-    video.muted = !video.muted;
-    if (video.muted) {
-        playerState.muted = true;
-    } else {
-        playerState.muted = false;
-        if (video.volume === 0) {
-            video.volume = 0.5;
-            playerState.volume = 0.5;
-        }
-    }
-    updateVolumeIcon();
-    updateVolumeSlider();
-}
-
-function onVolumeChange(e) {
-    const video = elements.videoPlayer;
-    if (!video) return;
-    const vol = parseFloat(e.target.value);
-    if (playerState.engine === 'vlc') {
-        playerState.volume = vol;
-        playerState.muted = vol === 0;
-        invoke('vlc_volume', { volume: Math.round(vol * 100) }).catch(console.error);
-        invoke('vlc_mute', { muted: playerState.muted }).catch(console.error);
-        updateVolumeIcon();
-        localStorage.setItem('mirai_volume', vol.toString());
-        localStorage.setItem('mirai_muted', playerState.muted.toString());
-        return;
-    }
-    video.volume = vol;
-    playerState.volume = vol;
-    video.muted = vol === 0;
-    playerState.muted = vol === 0;
-    updateVolumeIcon();
-    localStorage.setItem('mirai_volume', vol.toString());
-    localStorage.setItem('mirai_muted', video.muted.toString());
-}
-
-function onPlayerVolumeChange() {
-    const video = elements.videoPlayer;
-    if (!video) return;
-    playerState.volume = video.volume;
-    playerState.muted = video.muted;
-    updateVolumeIcon();
-    updateVolumeSlider();
-    localStorage.setItem('mirai_volume', video.volume.toString());
-    localStorage.setItem('mirai_muted', video.muted.toString());
-}
-
-function updateVolumeIcon() {
-    const btn = document.getElementById('player-volume-btn');
-    if (!btn) return;
-    const high = btn.querySelector('.icon-volume-high');
-    const low = btn.querySelector('.icon-volume-low');
-    const mute = btn.querySelector('.icon-volume-mute');
-    if (high) high.style.display = 'none';
-    if (low) low.style.display = 'none';
-    if (mute) mute.style.display = 'none';
-
-    const video = elements.videoPlayer;
-    const muted = playerState.engine === 'vlc' ? playerState.muted : (!video || video.muted);
-    const volume = playerState.engine === 'vlc' ? playerState.volume : (video?.volume || 0);
-    if (muted || volume === 0) {
-        if (mute) mute.style.display = 'block';
-    } else if (volume < 0.5) {
-        if (low) low.style.display = 'block';
-    } else {
-        if (high) high.style.display = 'block';
-    }
-}
-
-function updateVolumeSlider() {
-    const slider = document.getElementById('player-volume-slider');
-    const video = elements.videoPlayer;
-    if (slider && video) {
-        slider.value = playerState.engine === 'vlc'
-            ? (playerState.muted ? 0 : playerState.volume)
-            : (video.muted ? 0 : video.volume);
-    }
-}
-
-// ---- Progress Bar ----
-
-function onPlayerTimeUpdate() {
-    const video = elements.videoPlayer;
-    if (!video || playerState.isSeeking) return;
-
-    playerState.currentTime = video.currentTime;
-    playerState.duration = video.duration || 0;
-    updateProgressBar();
-    updateTimeDisplay();
-}
-
-function onPlayerMetadataLoaded() {
-    const video = elements.videoPlayer;
-    if (video) {
-        playerState.duration = video.duration;
-        updateTimeDisplay();
-    }
-}
-
-function onPlayerDurationChange() {
-    const video = elements.videoPlayer;
-    if (video && isFinite(video.duration)) {
-        playerState.duration = video.duration;
-        updateTimeDisplay();
-    }
-}
-
-function onPlayerProgress() {
-    const video = elements.videoPlayer;
-    if (!video || !video.buffered.length) return;
-    playerState.buffered = video.buffered.end(video.buffered.length - 1);
-    updateBufferedBar();
-}
-
-function onPlayerWaiting() {
-    if (elements.playerLoading) elements.playerLoading.classList.add('is-visible');
-}
-
-function onPlayerPlaying() {
-    if (elements.playerLoading) elements.playerLoading.classList.remove('is-visible');
-}
-
-function updateProgressBar() {
-    const played = document.getElementById('player-progress-played');
-    if (played && playerState.duration > 0) {
-        const pct = (playerState.currentTime / playerState.duration) * 100;
-        played.style.width = pct + '%';
-    }
-}
-
-function updateBufferedBar() {
-    const buffered = document.getElementById('player-progress-buffered');
-    if (buffered && playerState.duration > 0) {
-        const pct = (playerState.buffered / playerState.duration) * 100;
-        buffered.style.width = pct + '%';
-    }
-}
-
-function updateTimeDisplay() {
-    const curr = document.getElementById('player-current-time');
-    const dur = document.getElementById('player-duration');
-    if (curr) curr.textContent = formatPlayerTime(playerState.currentTime);
-    if (dur) dur.textContent = formatPlayerTime(playerState.duration);
-}
-
-function formatPlayerTime(seconds) {
-    if (!isFinite(seconds) || isNaN(seconds)) return '0:00';
-    const h = Math.floor(seconds / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    const s = Math.floor(seconds % 60);
-    if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-    return `${m}:${s.toString().padStart(2, '0')}`;
-}
-
-function onProgressClick(e) {
-    const bar = document.getElementById('player-progress-bar');
-    const video = elements.videoPlayer;
-    const duration = playerState.engine === 'vlc' ? playerState.duration : video?.duration;
-    if (!bar || !isFinite(duration)) return;
-
-    const rect = bar.getBoundingClientRect();
-    const pos = (e.clientX - rect.left) / rect.width;
-    if (playerState.engine === 'vlc') {
-        invoke('vlc_seek', { milliseconds: Math.round(pos * duration * 1000) }).catch(console.error);
-    } else {
-        video.currentTime = pos * duration;
-    }
-}
-
-function onProgressHover(e) {
-    const bar = document.getElementById('player-progress-bar');
-    const tooltip = document.getElementById('player-progress-tooltip');
-    const video = elements.videoPlayer;
-    const duration = playerState.engine === 'vlc' ? playerState.duration : video?.duration;
-    if (!bar || !tooltip || !isFinite(duration)) return;
-
-    const rect = bar.getBoundingClientRect();
-    const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    tooltip.textContent = formatPlayerTime(pos * duration);
-    tooltip.style.left = (pos * 100) + '%';
-}
-
-function onProgressLeave() {
-    // tooltip hides via CSS hover
-}
-
-function onProgressMouseDown(e) {
-    const bar = document.getElementById('player-progress-bar');
-    const video = elements.videoPlayer;
-    const duration = playerState.engine === 'vlc' ? playerState.duration : video?.duration;
-    if (!bar || !isFinite(duration)) return;
-
-    playerState.isSeeking = true;
-
-    const seek = (evt) => {
-        const rect = bar.getBoundingClientRect();
-        const pos = Math.max(0, Math.min(1, (evt.clientX - rect.left) / rect.width));
-        const played = document.getElementById('player-progress-played');
-        if (played) played.style.width = (pos * 100) + '%';
-        updateTimeDisplayAt(pos * duration);
-    };
-
-    const release = () => {
-        playerState.isSeeking = false;
-        document.removeEventListener('mousemove', seek);
-        document.removeEventListener('mouseup', release);
-
-        // Set final time
-        const rect = bar.getBoundingClientRect();
-        // Read current position from played bar width
-        const played = document.getElementById('player-progress-played');
-        if (played) {
-            const pct = parseFloat(played.style.width) / 100;
-            if (playerState.engine === 'vlc') {
-                invoke('vlc_seek', { milliseconds: Math.round(pct * duration * 1000) }).catch(console.error);
-            } else {
-                video.currentTime = pct * duration;
-            }
-        }
-    };
-
-    seek(e);
-    document.addEventListener('mousemove', seek);
-    document.addEventListener('mouseup', release);
-}
-
-function updateTimeDisplayAt(seconds) {
-    const curr = document.getElementById('player-current-time');
-    if (curr) curr.textContent = formatPlayerTime(seconds);
-}
-
-// ---- Controls Visibility ----
-
-function showControls() {
-    const overlay = document.getElementById('player-controls');
-    if (overlay) overlay.classList.add('visible');
-    const centerPlay = document.getElementById('player-center-play');
-    if (centerPlay && !playerState.isPlaying) centerPlay.classList.add('visible');
-    playerState.controlsVisible = true;
-    document.body.style.cursor = 'default';
-    scheduleHideControls();
-}
-
-function scheduleHideControls() {
-    clearTimeout(playerState.controlsTimeout);
-    if (playerState.engine === 'vlc') return;
-    if (!playerState.isPlaying) return; // Keep visible when paused
-    playerState.controlsTimeout = setTimeout(hideControls, 3000);
-}
-
-function hideControls() {
-    const overlay = document.getElementById('player-controls');
-    const centerPlay = document.getElementById('player-center-play');
-    if (overlay) overlay.classList.remove('visible');
-    if (centerPlay) centerPlay.classList.remove('visible');
-    playerState.controlsVisible = false;
-    document.body.style.cursor = 'none';
-    closeAllMenus();
-}
-
-// ---- Fullscreen ----
-
-function toggleFullscreen() {
-    const container = elements.playerScreen;
-    if (!container) return;
-    if (document.fullscreenElement) {
-        document.exitFullscreen().catch(() => {});
-    } else {
-        container.requestFullscreen().catch(() => {});
-    }
-}
-
-function onFullscreenChange() {
-    const btn = document.getElementById('player-fullscreen-btn');
-    playerState.isFullscreen = !!document.fullscreenElement;
-    if (btn) {
-        btn.querySelector('.icon-enter-fs').style.display = playerState.isFullscreen ? 'none' : 'block';
-        btn.querySelector('.icon-exit-fs').style.display = playerState.isFullscreen ? 'block' : 'none';
-    }
-    setTimeout(resizeEmbeddedVlc, 50);
-}
-
-// ---- PiP ----
-
-function togglePiP() {
-    const video = elements.videoPlayer;
-    if (!video) return;
-    if (document.pictureInPictureElement) {
-        document.exitPictureInPicture().catch(() => {});
-    } else if (video.requestPictureInPicture) {
-        video.requestPictureInPicture().catch(() => {});
-    }
-}
-
-// ---- Menus (Audio / Subtitles / Speed) ----
-
-function toggleMenu(type) {
-    const wasOpen = type === 'audio' ? playerState.audioMenuOpen :
-                   type === 'subtitle' ? playerState.subtitleMenuOpen :
-                   playerState.speedMenuOpen;
-    closeAllMenus();
-    if (!wasOpen) {
-        const menuId = type === 'audio' ? 'audio-track-menu' :
-                       type === 'subtitle' ? 'subtitle-menu' : 'speed-menu';
-        document.getElementById(menuId)?.classList.add('open');
-        if (type === 'audio') playerState.audioMenuOpen = true;
-        else if (type === 'subtitle') playerState.subtitleMenuOpen = true;
-        else playerState.speedMenuOpen = true;
-    }
-    showControls();
-    requestAnimationFrame(resizeEmbeddedVlc);
-}
-
-function closeAllMenus() {
-    document.querySelectorAll('.player-menu').forEach(m => m.classList.remove('open'));
-    playerState.audioMenuOpen = false;
-    playerState.subtitleMenuOpen = false;
-    playerState.speedMenuOpen = false;
-    requestAnimationFrame(resizeEmbeddedVlc);
-}
-
-function onDocumentClick(e) {
-    if (!e.target.closest('.player-menu-container') && !e.target.closest('.player-menu')) {
-        closeAllMenus();
-    }
-}
-
-// ---- Subtitle Support ----
-
-function setupSubtitleMenu() {
-    const trackList = document.getElementById('subtitle-track-list');
-    if (!trackList) return;
-
-    // Build subtitle track list
-    // "Off" is always first
-    trackList.innerHTML = '<button class="player-menu__item active" data-subtitle="off">Off</button>';
-
-    // Check for video textTracks (native)
-    const video = elements.videoPlayer;
-    if (video) {
-        const textTracks = video.textTracks;
-        for (let i = 0; i < textTracks.length; i++) {
-            const track = textTracks[i];
-            const label = track.label || track.language || `Subtitle ${i + 1}`;
-            const btn = document.createElement('button');
-            btn.className = 'player-menu__item';
-            btn.dataset.subtitle = 'native-' + i;
-            btn.textContent = label;
-            btn.onclick = () => setNativeSubtitle(i);
-            trackList.appendChild(btn);
-        }
-    }
-
-    // Add "Load SRT file..." option
-    const loadBtn = document.createElement('button');
-    loadBtn.className = 'player-menu__item';
-    loadBtn.dataset.subtitle = 'load';
-    loadBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14" style="margin-right:6px;flex-shrink:0"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg> Load Subtitle File...';
-    loadBtn.onclick = loadSubtitleFile;
-    trackList.appendChild(loadBtn);
-}
-
-function setNativeSubtitle(index) {
-    const video = elements.videoPlayer;
-    if (!video) return;
-
-    for (let i = 0; i < video.textTracks.length; i++) {
-        video.textTracks[i].mode = i === index ? 'showing' : 'hidden';
-    }
-
-    // Update active state in menu
-    document.querySelectorAll('#subtitle-track-list .player-menu__item').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.subtitle === 'native-' + index);
-    });
-}
-
-function setSubtitlesOff() {
-    const video = elements.videoPlayer;
-    if (!video) return;
-
-    for (let i = 0; i < video.textTracks.length; i++) {
-        video.textTracks[i].mode = 'hidden';
-    }
-
-    // Hide SRT overlay if any
-    const overlay = document.querySelector('.player-subtitle-overlay');
-    if (overlay) overlay.style.display = 'none';
-
-    document.querySelectorAll('#subtitle-track-list .player-menu__item').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.subtitle === 'off');
-    });
-}
-
-function loadSubtitleFile() {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.srt,.vtt,.ass,.ssa';
-    input.onchange = async (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
-        const text = await file.text();
-        const name = file.name;
-
-        if (name.endsWith('.vtt')) {
-            addVttTrack(text, name);
-        } else if (name.endsWith('.srt')) {
-            const vtt = srtToVtt(text);
-            addVttTrack(vtt, name);
-        }
-    };
-    input.click();
-}
-
-function srtToVtt(srt) {
-    let vtt = 'WEBVTT\n\n';
-    const blocks = srt.trim().split(/\n\n+/);
-    for (const block of blocks) {
-        const lines = block.split('\n');
-        // Skip sequence number if present
-        let startIdx = 0;
-        if (lines[0] && !lines[0].includes('-->')) startIdx = 1;
-        if (lines[startIdx] && lines[startIdx].includes('-->')) {
-            const timeLine = lines[startIdx]
-                .replace(/,(\d{3})/, '.$1'); // Replace comma with dot in timestamps
-            const text = lines.slice(startIdx + 1).join('\n');
-            vtt += timeLine + '\n' + text + '\n\n';
-        }
-    }
-    return vtt;
-}
-
-function addVttTrack(vttContent, label) {
-    const video = elements.videoPlayer;
-    if (!video) return;
-
-    const blob = new Blob([vttContent], { type: 'text/vtt' });
-    const url = URL.createObjectURL(blob);
-
-    const track = document.createElement('track');
-    track.kind = 'subtitles';
-    track.label = label;
-    track.srclang = 'en';
-    track.src = url;
-    track.default = true;
-    video.appendChild(track);
-
-    // Activate after loaded
-    track.addEventListener('load', () => {
-        // Update subtitle menu
-        const trackList = document.getElementById('subtitle-track-list');
-        if (trackList) {
-            const count = video.textTracks.length;
-            const btn = document.createElement('button');
-            btn.className = 'player-menu__item active';
-            btn.dataset.subtitle = 'native-' + (count - 1);
-            btn.textContent = label;
-            btn.onclick = () => setNativeSubtitle(count - 1);
-            // Insert before the "Load" button
-            const loadBtn = trackList.querySelector('[data-subtitle="load"]');
-            trackList.insertBefore(btn, loadBtn);
-        }
-        setNativeSubtitle(count - 1);
-    });
-
-    closeAllMenus();
-}
-
-// ---- Keyboard Shortcuts ----
-
-function onPlayerKeydown(e) {
-    // Only handle when player screen is visible
-    if (!elements.playerScreen || elements.playerScreen.style.display === 'none') return;
-
-    // Ignore if typing in an input
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
-
-    switch (e.key) {
-        case ' ':
-        case 'k':
-            e.preventDefault();
-            togglePlayPause();
-            break;
-        case 'ArrowLeft':
-            e.preventDefault();
-            skip(-10);
-            break;
-        case 'ArrowRight':
-            e.preventDefault();
-            skip(10);
-            break;
-        case 'ArrowUp':
-            e.preventDefault();
-            adjustVolume(0.05);
-            break;
-        case 'ArrowDown':
-            e.preventDefault();
-            adjustVolume(-0.05);
-            break;
-        case 'f':
-        case 'F':
-            e.preventDefault();
-            toggleFullscreen();
-            break;
-        case 'm':
-        case 'M':
-            e.preventDefault();
-            toggleMute();
-            break;
-        case 'p':
-        case 'P':
-            e.preventDefault();
-            togglePiP();
-            break;
-        case 'Escape':
-            if (document.fullscreenElement) {
-                document.exitFullscreen();
-            } else {
-                // Don't close player on Escape, just hide controls
-            }
-            break;
-        case 'j':
-        case 'J':
-            e.preventDefault();
-            skip(-10);
-            break;
-        case 'l':
-        case 'L':
-            e.preventDefault();
-            skip(10);
-            break;
-        case ',':
-            e.preventDefault();
-            skip(-5);
-            break;
-        case '.':
-            e.preventDefault();
-            skip(5);
-            break;
-        case '1': case '2': case '3': case '4': case '5':
-        case '6': case '7': case '8': case '9':
-            e.preventDefault();
-            seekToPercent(parseInt(e.key) * 10);
-            break;
-        case '0':
-            e.preventDefault();
-            seekToPercent(0);
-            break;
-    }
-}
-
-function adjustVolume(delta) {
-    const video = elements.videoPlayer;
-    if (!video) return;
-    if (playerState.engine === 'vlc') {
-        playerState.volume = Math.max(0, Math.min(1, playerState.volume + delta));
-        playerState.muted = false;
-        invoke('vlc_volume', { volume: Math.round(playerState.volume * 100) }).catch(console.error);
-        invoke('vlc_mute', { muted: false }).catch(console.error);
-        updateVolumeIcon();
-        updateVolumeSlider();
-        return;
-    }
-    video.volume = Math.max(0, Math.min(1, video.volume + delta));
-    video.muted = false;
-    playerState.volume = video.volume;
-    playerState.muted = false;
-    updateVolumeIcon();
-    updateVolumeSlider();
-}
-
-function seekToPercent(pct) {
-    const video = elements.videoPlayer;
-    if (playerState.engine === 'vlc') {
-        if (isFinite(playerState.duration)) {
-            invoke('vlc_seek', { milliseconds: Math.round((pct / 100) * playerState.duration * 1000) }).catch(console.error);
-        }
-        return;
-    }
-    if (!video || !isFinite(video.duration)) return;
-    video.currentTime = (pct / 100) * video.duration;
-}
-
-// ---- Overall Player UI Update ----
-
-function updatePlayerUI() {
-    updateTimeDisplay();
-    updateProgressBar();
-    updateBufferedBar();
-    updateVolumeIcon();
-    updateVolumeSlider();
-    updatePlayPauseIcon(playerState.isPlaying);
-    setupSubtitleMenu();
-
-    // Update speed menu active state
-    document.querySelectorAll('#speed-track-list .player-menu__item').forEach(btn => {
-        btn.classList.toggle('active', parseFloat(btn.dataset.speed) === playerState.playbackRate);
-    });
 }
 
 // ===========================================
@@ -3778,8 +2527,24 @@ function extractMovieTitle(filename) {
         title = title.replace(new RegExp(`(?<=[._\\s\\[(])${year}(?=[._\\s\\])-]|$)`, ''), ' ');
     }
 
-    // Remove release group suffixes at end (order matters — do this before general pattern stripping)
-    title = title.replace(/[-.\s]+(YIFY|YTS(?:\.MX|\.AG)?|RARBG|SPARKS|GECKOS|FGT|EVO|NTb|NTG|CMRG|FLEET|BLOW|SiGMA|AGLET|Pahe|PSA|QxR|USURY|Yamraaj|XDMovi|MoviesMod|DesireMovies|9xMovies|HDHub4u|FilmyZilla|Vegamovies|TamilRockers|Tamilmv|MoviesDA|1TamilMV|Bolly4u|Khatrimaza|WorldFree4u|Filmywap|Mp4moviez|Coolmoviez|Rdxhd|Movierulz|Jalshamoviez|Downloadhub|Skymovieshd|Cinemavilla|Moviesda|Isaimini|Tamilyogi|Gomovies|SSR|GalaxyRG|MkvCage|MkvHub|MkvKing|Tigole|YIFY|FraMeSToR|LAZYCUNTS|TOMMY|HANDJOB)[-.\s].*$/gi, '');
+    // Release group suffixes at the end. The group tag is usually the LAST
+    // token ("H.264-NTb"), so it must be allowed to end the string — the old
+    // pattern required a separator after the group and never matched those.
+    title = title.replace(/[-.\s]+(YIFY|YTS(?:\.MX|\.AG)?|RARBG|SPARKS|GECKOS|FGT|EVO|NTb|NTG|CMRG|FLEET|BLOW|SiGMA|AGLET|Pahe|PSA|QxR|USURY|Yamraaj|XDMovi|MoviesMod|DesireMovies|9xMovies|HDHub4u|FilmyZilla|Vegamovies|TamilRockers|Tamilmv|MoviesDA|1TamilMV|Bolly4u|Khatrimaza|WorldFree4u|Filmywap|Mp4moviez|Coolmoviez|Rdxhd|Movierulz|Jalshamoviez|Downloadhub|Skymovieshd|Cinemavilla|Moviesda|Isaimini|Tamilyogi|Gomovies|SSR|GalaxyRG|MkvCage|MkvHub|MkvKing|Tigole|FraMeSToR|LAZYCUNTS|TOMMY|HANDJOB|TGx|CMS|HONE|FRDS|TTR|AMZN|WEB-DL)(?=[-.\s]|$).*$/gi, '');
+
+    // Unknown release groups (nothing enumerates every group tag). Strip a
+    // trailing -TOKEN only when what precedes it still looks like a release,
+    // so real titles ending in a short word ("...No.Way") are left alone.
+    const groupTail = title.match(/[-.\s][A-Za-z0-9]{2,16}$/);
+    if (groupTail && groupTail.index > 0) {
+        const head = title.slice(0, groupTail.index);
+        // The year has already been removed by this point, so the only release
+        // markers left are quality/source tokens — "1080p" must count, not just
+        // a bare "1080", or every "...1080p.WEB.H264-GROUP" survives intact.
+        if (/(19|20)\d{2}|\b\d{3,4}\s*[pi]\b|\b(1080|720|2160|480|4K)\b|BluRay|WEB-?DL|WEBRip|HDTV|BRRip|BDRip/i.test(head)) {
+            title = head;
+        }
+    }
 
     const patterns = [
         /\(\s*\)/g,                                                           // Empty parentheses
@@ -3787,10 +2552,13 @@ function extractMovieTitle(filename) {
         /\[.*?\]/g,                                                            // [anything]
         /\{.*?\}/g,                                                            // {anything}
         /\b(S\d{1,2}E\d{1,2}(?:-?E?\d{1,2})?|Season\s?\d+|Episode\s?\d+)\b/gi,  // Series patterns
-        /\b(2160|1080|720|480|4K|UHD|HDR10\+?|HDR|SDR|DV|Dolby\.?Vision)\b/gi,  // Quality
-        /\b(BluRay|BRRip|BDRip|WEBRip|WEB-DL|WEBDL|HDTV|DVDRip|DVDScr|HDRip|HQ|AMZN|NF|DSNP|HMAX|ATVP|PCOK|HULU|STV)\b/gi,  // Source
+        /\b(?:2160|1080|720|480)\s*[pi]\b/gi,                                  // 1080p / 720i
+        /(?<=[._\s\-\[(])(?:2160|1080|720|480)(?=[._\s\]\)-]|$)/gi,            // bare 1080
+        /\b(4K|UHD|HDR10\+?|HDR|SDR|DV|Dolby\.?Vision)\b/gi,                   // Quality
+        /\b(BluRay|BRRip|BDRip|WEBRip|WEB-DL|WEBDL|WEB|HDTV|DVDRip|DVDScr|HDRip|HQ|AMZN|NF|DSNP|HMAX|ATVP|PCOK|HULU|STV)\b/gi,  // Source
         /\b(x\.?264|x\.?265|H\.?264|H\.?265|HEVC|AVC|XviD|DivX|AV1|VP9|10bit|8bit|Hi10P)\b/gi,  // Codec
         /\b(AAC|AC3|DTS(?:-HD|-MA|-X)?|FLAC|MP3|EAC3|TrueHD|Atmos|DD\+?5\.?1|DDP?\d\.?\d?|MA\.\d\.\d)\b/gi,  // Audio
+        /(?<=[._\s\-\[(])[257]\.[01](?=[._\s\]\)-]|$)/g,                       // bare 5.1 / 7.1 / 2.0
         // Language tags ONLY when appearing as standalone noise tokens (after a separator), not as part of a title
         /(?<=[._\s\[-])(Dual|Multi|ESub|ESubs|Subs?|Subtitles?|English|Hindi|Tamil|Telugu|Kannada|Malayalam|Bengali|Punjabi|Marathi|Korean|Japanese|Chinese|Arabic|Spanish|French|German|Italian|Portuguese|Russian|Turkish|Thai|Vietnamese)(?=[._\s\]-]|$)/gi,
         /\b(Extended|Unrated|Directors?\.?Cut|Theatrical|Remastered|IMAX|Open\.?Matte|Hybrid)\b/gi,
@@ -3928,7 +2696,7 @@ function groupMediaBySeries(mediaFiles) {
         const seriesInfo = detectSeriesInfo(file.file_name);
 
         if (seriesInfo.isSeries) {
-            const showName = seriesInfo.showName.toLowerCase();
+            const showName = normalizeTitleKey(seriesInfo.showName);
 
             // Initialize series entry if not exists
             if (!seriesMap.has(showName)) {
@@ -3951,7 +2719,7 @@ function groupMediaBySeries(mediaFiles) {
 
             // Track source and quality
             if (file.sourceId) show.sources.add(file.sourceId);
-            detectQuality(file.file_name).forEach(q => show.qualities.add(q));
+            detectQuality(file.file_name, file.height).forEach(q => show.qualities.add(q));
 
             // Initialize season if not exists
             if (!show.seasons.has(seriesInfo.season)) {
@@ -3994,22 +2762,32 @@ function groupMediaBySeries(mediaFiles) {
 /**
  * Detect video quality from filename
  */
-function detectQuality(filename) {
+function detectQuality(filename, height = null) {
     const qualities = [];
     const lower = filename.toLowerCase();
 
-    if (lower.includes('2160') || lower.includes('4k') || lower.includes('uhd')) {
-        qualities.push('4K');
+    // Telegram reports the real video height; trust it over the filename.
+    if (height > 0) {
+        if (height >= 1800) qualities.push('4K');
+        else if (height >= 1000) qualities.push('1080p');
+        else if (height >= 700) qualities.push('720p');
+        else qualities.push(`${height}p`);
+    } else {
+        if (lower.includes('2160') || lower.includes('4k') || lower.includes('uhd')) {
+            qualities.push('4K');
+        }
+        if (lower.includes('1080')) {
+            qualities.push('1080p');
+        }
+        if (lower.includes('720')) {
+            qualities.push('720p');
+        }
+        if (lower.includes('480')) {
+            qualities.push('480p');
+        }
     }
-    if (lower.includes('1080')) {
-        qualities.push('1080p');
-    }
-    if (lower.includes('720')) {
-        qualities.push('720p');
-    }
-    if (lower.includes('480')) {
-        qualities.push('480p');
-    }
+
+    // HDR is never in the video attributes, only ever in the name.
     if (lower.includes('hdr')) {
         qualities.push('HDR');
     }
@@ -4039,67 +2817,65 @@ function findLatestEpisode(show) {
 /**
  * Find next episode after given episode
  */
-function findNextEpisode(show, currentSeason, currentEpisode) {
-    const season = show.seasons.get(currentSeason);
-    if (!season) return null;
-
-    // Try next episode in same season
-    const nextInSeason = season.find(ep => ep.episode === currentEpisode + 1);
-    if (nextInSeason) return nextInSeason;
-
-    // Try first episode of next season
-    const nextSeasonNum = currentSeason + 1;
-    const nextSeason = show.seasons.get(nextSeasonNum);
-    if (nextSeason && nextSeason.length > 0) {
-        return nextSeason[0]; // First episode of next season
-    }
-
-    return null; // No next episode (series finished)
-}
-
 /**
  * IMPROVED DEDUPLICATION with series support
  */
+/**
+ * Canonical form of a title for equality tests. Strips every separator so
+ * "Avengers: Endgame", "Avengers.Endgame" and "Avengers Endgame" collapse to
+ * one key — punctuation is cosmetic in release names but was previously part
+ * of the identity, which let the same film through as separate entries.
+ */
+function normalizeTitleKey(value) {
+    return (value || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
 function deduplicateMediaFiles(files) {
-    const seen = new Map();
-    const deduplicated = [];
+    // key -> bucket of kept entries [{ index, year, file }]
+    const buckets = new Map();
+    const kept = [];
 
     for (const file of files) {
         const seriesInfo = detectSeriesInfo(file.file_name);
-
         let key;
+        let year = null;
+
         if (seriesInfo.isSeries) {
-            // For series: use show name + season + episode
-            const showKey = seriesInfo.showName.toLowerCase().replace(/\s+/g, '');
-            key = `series_${showKey}_s${seriesInfo.season}e${seriesInfo.episode}`;
+            key = `series:${normalizeTitleKey(seriesInfo.showName)}:s${seriesInfo.season}e${seriesInfo.episode}`;
         } else {
-            // For movies: use title + year
-            const { title, year } = extractMovieTitle(file.file_name);
-            const titleKey = title.toLowerCase().replace(/\s+/g, '');
-            key = `movie_${titleKey}_${year || 'unknown'}`;
+            const parsed = extractMovieTitle(file.file_name);
+            year = parsed.year;
+            key = `movie:${normalizeTitleKey(parsed.title)}`;
         }
 
-        // If duplicate found, keep the best quality version
-        if (seen.has(key)) {
-            const existing = seen.get(key);
-            const shouldReplace = compareFileQuality(file, existing);
+        let bucket = buckets.get(key);
+        if (!bucket) {
+            bucket = [];
+            buckets.set(key, bucket);
+        }
 
-            if (shouldReplace) {
-                // Replace existing with better version
-                const index = deduplicated.indexOf(existing);
-                deduplicated[index] = file;
-                seen.set(key, file);
-            }
-            // Otherwise keep existing, skip this one
-        } else {
-            // New file, add it
-            seen.set(key, file);
-            deduplicated.push(file);
+        // A missing year must not split a film into two entries. Two files that
+        // BOTH name a year are only the same film when the years agree, so
+        // remakes sharing a title (The Thing 1982 / 2011) stay separate.
+        const match = bucket.find(entry =>
+            entry.year === null || year === null || entry.year === year);
+
+        if (!match) {
+            bucket.push({ index: kept.length, year, file });
+            kept.push(file);
+            continue;
+        }
+
+        // Same film: keep the better copy.
+        if (compareFileQuality(file, match.file)) {
+            kept[match.index] = file;
+            match.file = file;
+            if (year !== null) match.year = year;
         }
     }
 
-    console.log(`Deduplication: ${files.length} files -> ${deduplicated.length} unique files`);
-    return deduplicated;
+    console.log(`Deduplication: ${files.length} files -> ${kept.length} unique files`);
+    return kept;
 }
 
 /**
@@ -4113,8 +2889,8 @@ function compareFileQuality(file1, file2) {
     }
 
     // Priority 2: Resolution
-    const qualities1 = detectQuality(file1.file_name);
-    const qualities2 = detectQuality(file2.file_name);
+    const qualities1 = detectQuality(file1.file_name, file1.height);
+    const qualities2 = detectQuality(file2.file_name, file2.height);
 
     const qualityOrder = { '4K': 4, '1080p': 3, '720p': 2, '480p': 1 };
     const maxQuality1 = Math.max(...qualities1.map(q => qualityOrder[q] || 0));
@@ -4137,13 +2913,20 @@ function compareFileQuality(file1, file2) {
 }
 
 /**
+ * Bump whenever the metadata source changes shape. Entries written by an older
+ * provider stay valid for the full 24h cache TTL, so without this a stale record
+ * with an empty Plot would keep suppressing descriptions until it expired.
+ */
+const IMDB_CACHE_VERSION = 'v2';
+
+/**
  * Search IMDb via Rust backend - with TTL cache
  * Returns a normalized movieData object with the same shape used throughout the UI.
  */
 async function searchIMDb(title) {
     if (!title) return null;
 
-    const cacheKey = `imdb_${title.toLowerCase()}`;
+    const cacheKey = `${IMDB_CACHE_VERSION}_imdb_${title.toLowerCase()}`;
 
     const cached = getCacheItem(cacheKey);
     if (cached !== null) return cached;
@@ -4330,60 +3113,25 @@ function getTelegramThumbUrl(file) {
     return null;
 }
 
-/**
- * Handle image load error - fallback to Telegram thumbnail
- * @param {HTMLImageElement} img - The image element that failed to load
- */
-function handlePosterError(img) {
-    const card = img.closest('.movie-card, .continue-card, .movie-poster-card');
-    if (!card) return;
-
-    const thumbUrl = card.dataset.thumbUrl;
-
-    // Try Telegram thumbnail as fallback
-    if (thumbUrl && img.src !== thumbUrl) {
-        img.src = thumbUrl;
-        return;
-    }
-
-    // If no fallback or fallback also failed, show placeholder
-    card.classList.add('poster-error');
-    img.style.display = 'none';
-}
-
-function sortFiles(files, sortKey) {
-    const sorted = [...files];
-    switch (sortKey) {
-        case 'date-desc':
-            sorted.sort((a, b) => b.date - a.date);
-            break;
-        case 'date-asc':
-            sorted.sort((a, b) => a.date - b.date);
-            break;
-        case 'size-desc':
-            sorted.sort((a, b) => b.file_size - a.file_size);
-            break;
-        case 'size-asc':
-            sorted.sort((a, b) => a.file_size - b.file_size);
-            break;
-        case 'name-asc':
-            sorted.sort((a, b) => a.file_name.localeCompare(b.file_name));
-            break;
-        case 'name-desc':
-            sorted.sort((a, b) => b.file_name.localeCompare(a.file_name));
-            break;
-    }
-    return sorted;
-}
-
 // ===========================================
 // MOVIE GRID RENDERING (OPTIMIZED)
 // ===========================================
 
 async function renderMovieGrid() {
     const renderGeneration = ++movieGridRenderGeneration;
+    const sorted = [...mediaFiles].sort((a, b) => b.message_id - a.message_id);
+    const { movies: allMovies, series: allSeries } = groupMediaBySeries(sorted);
+    libraryStats = { movies: allMovies.length, series: allSeries.size };
+    const total = allMovies.length + allSeries.size;
+    document.getElementById('sidebar-library-count').textContent = total;
+    document.getElementById('sidebar-sources-count').textContent = sourcesConfig.sources.length;
+    document.getElementById('collection-count').textContent = `${total} ${total === 1 ? 'title' : 'titles'}`;
+    const sourceCount = sourcesConfig.sources.length;
+    document.getElementById('library-summary').textContent = `${allMovies.length} ${allMovies.length === 1 ? 'movie' : 'movies'} · ${allSeries.size} ${allSeries.size === 1 ? 'show' : 'shows'} · ${sourceCount} connected ${sourceCount === 1 ? 'source' : 'sources'}`;
+    refreshHomeVisibility();
 
     if (mediaFiles.length === 0) {
+        document.getElementById('collection-empty').style.display = 'none';
         if (elements.emptyState) elements.emptyState.style.display = 'flex';
         // Clear sections if empty
         if (elements.latestReleasesRow) elements.latestReleasesRow.innerHTML = '';
@@ -4392,23 +3140,14 @@ async function renderMovieGrid() {
     }
     if (elements.emptyState) elements.emptyState.style.display = 'none';
 
-    // Sort files logic
-    let sorted = [...mediaFiles];
-    if (currentSort === 'date-desc') {
-        sorted.sort((a, b) => b.message_id - a.message_id);
-    } else if (currentSort === 'date-asc') {
-        sorted.sort((a, b) => a.message_id - b.message_id);
-    } else if (currentSort === 'size-desc') {
-        sorted.sort((a, b) => b.file_size - a.file_size);
-    }
-
-    // Group by series vs movies
-    const { movies, series } = groupMediaBySeries(sorted);
-    console.log(`Rendering: ${series.size} series, ${movies.length} movies`);
+    const movies = libraryFilter === 'series' ? [] : [...allMovies];
+    const series = libraryFilter === 'movies' ? new Map() : allSeries;
+    if (librarySort === 'title') movies.sort((a, b) => extractMovieTitle(a.file_name).title.localeCompare(extractMovieTitle(b.file_name).title));
+    document.getElementById('collection-empty').style.display = movies.length + series.size === 0 ? 'block' : 'none';
 
     // 1. Render Latest Releases (Top 15 movies only) to Horizontal Row
     if (elements.latestReleasesRow) {
-        renderSectionRowOptimized(movies.slice(0, 15), elements.latestReleasesRow);
+        renderSectionRowOptimized(allMovies.slice(0, 15), elements.latestReleasesRow);
     }
 
     // 2. Render Main Grid with series and movies
@@ -4428,8 +3167,13 @@ async function renderMovieGrid() {
             movieCardsHTML.push(renderMovieCardHTML(file, null));
         }
 
-        // Combine series + movies
+        // Ignore a slower metadata response after a newer filter selection.
+        if (renderGeneration !== movieGridRenderGeneration) return;
         elements.movieGrid.innerHTML = seriesCards.join('') + movieCardsHTML.join('');
+        const cards = [...elements.movieGrid.children].sort((a, b) => librarySort === 'title'
+            ? a.querySelector('h3').textContent.localeCompare(b.querySelector('h3').textContent)
+            : Number(b.dataset.added) - Number(a.dataset.added));
+        elements.movieGrid.replaceChildren(...cards);
 
         // Attach series card click listeners
         attachSeriesCardListeners(series);
@@ -4470,7 +3214,10 @@ async function renderMovieGrid() {
  * Render a horizontal scrolling row of movies (OPTIMIZED with batch fetch)
  */
 async function renderSectionRowOptimized(files, container) {
-    if (!container || files.length === 0) return;
+    if (!container) return;
+    if (files.length === 0) { container.innerHTML = ''; return; }
+    const generation = String(Number(container.dataset.renderGeneration || 0) + 1);
+    container.dataset.renderGeneration = generation;
 
     // Render Skeletons first for immediate feedback
     container.innerHTML = files.map((file, index) => `
@@ -4479,6 +3226,7 @@ async function renderSectionRowOptimized(files, container) {
 
     // Batch fetch all movie info at once
     const movieInfoMap = await batchFetchMovieInfo(files, 5);
+    if (container.dataset.renderGeneration !== generation) return;
 
     // Update all cards with fetched data
     for (let i = 0; i < files.length; i++) {
@@ -4489,100 +3237,26 @@ async function renderSectionRowOptimized(files, container) {
 }
 
 /**
- * Legacy render function for backwards compatibility
- */
-async function renderSectionRow(files, container) {
-    return renderSectionRowOptimized(files, container);
-}
-
-/**
  * Render search page grid with movies
  */
-async function renderSearchGrid(files, sectionTitle = 'Trending') {
+async function renderSearchGrid(files, sectionTitle = 'In your library') {
     const grid = elements.searchResults;
-    const emptyState = elements.searchEmpty;
-    const titleEl = elements.searchSectionTitle;
-
     if (!grid) return;
+    const generation = String(Number(grid.dataset.renderGeneration || 0) + 1);
+    grid.dataset.renderGeneration = generation;
+    elements.searchSectionTitle.textContent = sectionTitle;
+    elements.searchEmpty.style.display = files?.length ? 'none' : 'flex';
+    grid.innerHTML = (files || []).map(file => renderMovieCardHTML(file, null)).join('');
 
-    // Update section title
-    if (titleEl) {
-        titleEl.textContent = sectionTitle;
-    }
-
-    // Handle empty results
-    if (!files || files.length === 0) {
-        grid.innerHTML = '';
-        if (emptyState) emptyState.style.display = 'flex';
-        return;
-    }
-
-    if (emptyState) emptyState.style.display = 'none';
-
-    // Render skeleton cards first
-    grid.innerHTML = files.map((file, index) => `
-        <div class="movie-card movie-card--skeleton" data-search-index="${index}"></div>
-    `).join('');
-
-    // Populate movie cards with data
-    for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const movieData = await searchMovieInfo(file.file_name);
-
-        const card = grid.querySelector(`[data-search-index="${i}"]`);
-        if (!card) continue;
-
-        const posterUrl = getPosterUrl(movieData, file);
-        const { title: extractedTitle } = extractMovieTitle(file.file_name);
-        const title = movieData?.Title || extractedTitle;
-        const year = movieData?.Year || '';
-        const rating = movieData?.imdbRating || '';
-
-        card.className = 'movie-card';
-        card.dataset.messageId = file.message_id;
-        card.dataset.fileName = file.file_name;
-        // Store file info for fallback
-        card.dataset.hasThumb = file?.has_thumb ? 'true' : 'false';
-        card.dataset.thumbUrl = file?.has_thumb ? buildBackendUrl(`/thumb/${file.message_id}`) : '';
-
-        card.innerHTML = `
-            ${posterUrl
-                ? `<img class="movie-card__poster" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; var t=this.parentElement.dataset.thumbUrl; if(t&&this.src!==t){this.src=t;}else{this.parentElement.classList.add('poster-error');}">`
-                : `<div class="movie-card__placeholder">
-                     <div class="movie-card__placeholder-icon">
-                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                         <rect x="2" y="4" width="20" height="16" rx="2"/>
-                         <path d="M2 8h20M2 12h20M7 4v16"/>
-                       </svg>
-                     </div>
-                     <span class="movie-card__placeholder-title">${escapeHtml(title)}</span>
-                   </div>`
-            }
-            <div class="movie-card__gradient"></div>
-            <div class="movie-card__info">
-                <h3 class="movie-card__title">${escapeHtml(title)}</h3>
-                <div class="movie-card__meta">
-                    ${year ? `<span>${year}</span>` : ''}
-                    ${rating && rating !== 'N/A' ? `<span>⭐ ${rating}</span>` : ''}
-                </div>
-            </div>
-            <div class="movie-card__play-overlay">
-                <div class="movie-card__play-icon">
-                    <svg viewBox="0 0 24 24" fill="currentColor" width="32" height="32">
-                        <path d="M8 5v14l11-7z"/>
-                    </svg>
-                </div>
-            </div>
-        `;
-
-        // Click handler
-        card.onclick = () => {
-            showDetailModal(file.message_id, file.file_name);
-        };
-
-        // Batch rendering to prevent freeze
-        if (i % 8 === 0) {
-            await new Promise(resolve => setTimeout(resolve, 50));
+    for (let i = 0; i < (files?.length || 0); i += 10) {
+        const batch = files.slice(i, i + 10);
+        const info = await batchFetchMovieInfo(batch, 5);
+        if (grid.dataset.renderGeneration !== generation) return;
+        for (const file of batch) {
+            const card = [...grid.children].find(item =>
+                Number(item.dataset.messageId) === file.message_id &&
+                (item.dataset.openSourceId || 'me') === (file.sourceId || 'me'));
+            if (card && info.get(file.file_name)) card.innerHTML = movieCardContents(file, info.get(file.file_name));
         }
     }
 }
@@ -4590,77 +3264,7 @@ async function renderSearchGrid(files, sectionTitle = 'Trending') {
 function updateMovieCard(file, movieData, index, container, type = 'grid') {
     const selector = type === 'row' ? `[data-row-index="${index}"]` : `[data-index="${index}"]`;
     const card = container.querySelector(selector);
-    if (!card) return;
-
-    // Prioritize Telegram thumbnail, fallback to API poster
-    const posterUrl = getPosterUrl(movieData, file);
-    const { title: extractedTitle } = extractMovieTitle(file.file_name);
-    const title = movieData?.Title || extractedTitle;
-    const year = movieData?.Year || '';
-    const rating = movieData?.imdbRating || '';
-    const duration = movieData?.Runtime || formatDuration(file.duration);
-    const genre = movieData?.Genre || '';
-
-    card.className = 'movie-card';
-    card.dataset.messageId = file.message_id;
-    card.dataset.fileName = file.file_name;
-    // Store file info for fallback
-    card.dataset.hasThumb = file?.has_thumb ? 'true' : 'false';
-    card.dataset.thumbUrl = file?.has_thumb ? buildBackendUrl(`/thumb/${file.message_id}`) : '';
-
-    card.innerHTML = `
-        ${posterUrl
-            ? `<img class="movie-card__poster" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; var t=this.parentElement.dataset.thumbUrl; if(t&&this.src!==t){this.src=t;}else{this.parentElement.classList.add('poster-error');}">`
-            : `<div class="movie-card__placeholder">
-                 <div class="movie-card__placeholder-icon">
-                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                     <rect x="2" y="4" width="20" height="16" rx="2"/>
-                     <path d="M2 8h20M2 12h20M7 4v16"/>
-                   </svg>
-                 </div>
-                 <span class="movie-card__placeholder-title">${escapeHtml(title)}</span>
-               </div>`
-        }
-        <div class="movie-card__gradient"></div>
-        <div class="movie-card__info">
-            <h3 class="movie-card__title">${escapeHtml(title)}</h3>
-            <div class="movie-card__meta">
-                ${year ? `<span>${year}</span>` : ''}
-                ${rating && rating !== 'N/A' ? `<span>⭐ ${rating}</span>` : ''}
-                ${duration && duration !== 'N/A' ? `<span>${duration}</span>` : ''}
-            </div>
-            ${genre ? `
-                <div class="movie-card__genres">
-                    ${genre.split(',').slice(0, 2).map(g => `<span class="genre-tag">${g.trim()}</span>`).join('')}
-                </div>
-            ` : ''}
-        </div>
-        <div class="movie-card__play-overlay">
-            <div class="movie-card__play-icon">
-                <svg viewBox="0 0 24 24" fill="currentColor" width="32" height="32">
-                    <path d="M8 5v14l11-7z"/>
-                </svg>
-            </div>
-        </div>
-        <button class="movie-card__download-btn" title="Download" data-download="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                <polyline points="7 10 12 15 17 10"/>
-                <line x1="12" y1="15" x2="12" y2="3"/>
-            </svg>
-        </button>
-    `;
-
-    // Make card clickable — download button stops propagation
-    card.onclick = (e) => {
-        if (e.target.closest('[data-download]')) {
-            downloadFile(file.message_id, file.file_name, file.sourceId);
-            return;
-        }
-        showDetailModal(file.message_id, file.file_name);
-    };
-
-    card.dataset.omdb = JSON.stringify(movieData || {});
+    if (card) card.outerHTML = renderMovieCardHTML(file, movieData);
 }
 
 // ===========================================
@@ -4679,10 +3283,9 @@ async function renderSeriesCard(show) {
 
     const totalSeasons = show.totalSeasons;
     const totalEpisodes = show.totalEpisodes;
-    const qualities = Array.from(show.qualities).join(', ');
-
     return `
-        <div class="series-card" data-show-name="${escapeHtml(show.nameKey)}">
+        <div class="series-card" role="button" tabindex="0" aria-label="Browse ${escapeAttr(show.name)} episodes" data-added="${Math.max(...[...show.seasons.values()].flat().map(file => file.message_id))}" data-show-name="${escapeAttr(show.nameKey)}">
+            <div class="series-card__artwork">
             ${posterUrl ?
             `<img class="series-card__poster" src="${posterUrl}" alt="${escapeHtml(show.name)}" loading="lazy">` :
             `<div class="series-card__placeholder">
@@ -4693,21 +3296,13 @@ async function renderSeriesCard(show) {
                 </div>`
         }
             <div class="series-card__badge">TV SERIES</div>
-            <div class="series-card__gradient"></div>
+            </div>
             <div class="series-card__info">
                 <h3 class="series-card__title">${escapeHtml(show.name)}</h3>
                 <div class="series-card__meta">
-                    <span>${totalSeasons} Season${totalSeasons > 1 ? 's' : ''}</span>
-                    <span>•</span>
-                    <span>${totalEpisodes} Episode${totalEpisodes > 1 ? 's' : ''}</span>
-                    ${qualities ? `<span>•</span><span>${qualities}</span>` : ''}
-                </div>
-            </div>
-            <div class="series-card__play-overlay">
-                <div class="series-card__play-icon">
-                    <svg viewBox="0 0 24 24" fill="currentColor" width="32" height="32">
-                        <path d="M8 5v14l11-7z"/>
-                    </svg>
+                    <span>${totalSeasons} season${totalSeasons > 1 ? 's' : ''}</span>
+                    <span>·</span>
+                    <span>${totalEpisodes} episodes</span>
                 </div>
             </div>
         </div>
@@ -4726,8 +3321,8 @@ function expandSeries(showName, seriesMap) {
     modal.className = 'series-detail-modal';
     modal.innerHTML = `
         <div class="series-detail-modal__backdrop"></div>
-        <div class="series-detail-modal__content">
-            <button class="series-detail-modal__close">
+        <div class="series-detail-modal__content" role="dialog" aria-modal="true" aria-labelledby="series-dialog-title" tabindex="-1">
+            <button class="series-detail-modal__close" aria-label="Close series details">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <line x1="18" y1="6" x2="6" y2="18"></line>
                     <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -4735,7 +3330,7 @@ function expandSeries(showName, seriesMap) {
             </button>
             
             <div class="series-detail-header">
-                <h2>${escapeHtml(show.name)}</h2>
+                <h2 id="series-dialog-title">${escapeHtml(show.name)}</h2>
                 <p class="series-detail-stats">
                     ${show.totalSeasons} Seasons • ${show.totalEpisodes} Episodes
                 </p>
@@ -4749,13 +3344,11 @@ function expandSeries(showName, seriesMap) {
 
     document.body.appendChild(modal);
 
-    // Close handlers
-    modal.querySelector('.series-detail-modal__close').addEventListener('click', () => {
-        modal.remove();
-    });
-    modal.querySelector('.series-detail-modal__backdrop').addEventListener('click', () => {
-        modal.remove();
-    });
+    const panel = modal.querySelector('[role="dialog"]');
+    const close = () => { modal.remove(); releaseDialog(panel); };
+    focusDialog(panel, close);
+    modal.querySelector('.series-detail-modal__close').addEventListener('click', close);
+    modal.querySelector('.series-detail-modal__backdrop').addEventListener('click', close);
 
     // Season accordion handlers
     modal.querySelectorAll('.season-header').forEach(header => {
@@ -4770,7 +3363,7 @@ function expandSeries(showName, seriesMap) {
             const messageId = parseInt(item.dataset.messageId);
             const fileName = item.dataset.fileName;
             const sourceId = item.dataset.sourceId;
-            modal.remove();
+            close();
             openPlayerScreen(messageId, fileName, sourceId);
         });
     });
@@ -4819,48 +3412,42 @@ function renderSeasonsList(show) {
 /**
  * Render a single movie card as HTML string (for series integration)
  */
-function renderMovieCardHTML(file, movieData) {
+function movieCardContents(file, movieData) {
     const posterUrl = getPosterUrl(movieData, file);
-    const { title: extractedTitle } = extractMovieTitle(file.file_name);
-    const title = movieData?.Title || extractedTitle;
-    const year = movieData?.Year || '';
-    const rating = movieData?.imdbRating || '';
-    const thumbUrl = file?.has_thumb
-        ? buildBackendUrl(`/thumb/${file.message_id}`, { source: file.sourceId && file.sourceId !== 'me' ? file.sourceId : null })
-        : '';
-
+    const extracted = extractMovieTitle(file.file_name);
+    const title = movieData?.Title || extracted.title;
+    const year = movieData?.Year || extracted.year || '';
+    const rating = movieData?.imdbRating;
+    const duration = movieData?.Runtime || formatDuration(file.duration);
     return `
-        <div class="movie-card" 
-             data-message-id="${file.message_id}" 
-             data-file-name="${escapeHtml(file.file_name)}"
-             data-thumb-url="${thumbUrl}"
-             onclick="showDetailModal(${file.message_id}, '${escapeHtml(file.file_name).replace(/'/g, "\\'")}')">
-            ${posterUrl ?
-            `<img class="movie-card__poster" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.onerror=null; var t=this.parentElement.dataset.thumbUrl; if(t&&this.src!==t){this.src=t;}else{this.parentElement.classList.add('poster-error');}">` :
-            `<div class="movie-card__placeholder">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                        <rect x="2" y="4" width="20" height="16" rx="2"/>
-                        <path d="M2 8h20M2 12h20M7 4v16"/>
-                    </svg>
-                </div>`
-        }
-            <div class="movie-card__gradient"></div>
-            <div class="movie-card__info">
-                <h3 class="movie-card__title">${escapeHtml(title)}</h3>
-                <div class="movie-card__meta">
-                    ${year ? `<span>${year}</span>` : ''}
-                    ${rating && rating !== 'N/A' ? `<span>⭐ ${rating}</span>` : ''}
-                </div>
-            </div>
-            <div class="movie-card__play-overlay">
-                <div class="movie-card__play-icon">
-                    <svg viewBox="0 0 24 24" fill="currentColor" width="32" height="32">
-                        <path d="M8 5v14l11-7z"/>
-                    </svg>
-                </div>
-            </div>
+        <div class="movie-card__artwork">
+            ${posterUrl
+                ? `<img class="movie-card__poster" src="${escapeAttr(posterUrl)}" alt="${escapeAttr(title)}" loading="lazy" decoding="async"${posterFallbackAttrs(getTelegramThumbUrl(file))}>`
+                : `<div class="movie-card__placeholder"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4m-4 6h4m10-6h4m-4 6h4"/></svg></div>`}
+            <div class="movie-card__play-overlay" aria-hidden="true"><div class="movie-card__play-icon"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></div></div>
+            ${resumeProgressHTML(file)}
+            <button type="button" class="movie-card__download-btn" title="Download" aria-label="Download ${escapeAttr(title)}" data-download="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" width="14" height="14"><path d="M5 16v4h14v-4M12 3v12m-4-4 4 4 4-4"/></svg></button>
         </div>
-    `;
+        <div class="movie-card__info">
+            <h3 class="movie-card__title" title="${escapeAttr(title)}">${escapeHtml(title)}</h3>
+            <div class="movie-card__meta">
+                ${year ? `<span>${escapeHtml(String(year))}</span>` : ''}
+                ${duration && duration !== 'N/A' ? `<span>${escapeHtml(duration)}</span>` : ''}
+                ${rating && rating !== 'N/A' ? `<span class="card-rating" aria-label="IMDb rating ${escapeAttr(rating)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m12 3 2.8 5.7 6.3.9-4.6 4.4 1.1 6.3-5.6-3-5.6 3 1.1-6.3L3 9.6l6.2-.9Z"/></svg>${escapeHtml(rating)}</span>` : ''}
+            </div>
+        </div>`;
+}
+
+function renderMovieCardHTML(file, movieData) {
+    const title = movieData?.Title || extractMovieTitle(file.file_name).title;
+    return `<div class="movie-card" role="button" tabindex="0" aria-label="View ${escapeAttr(title)}"
+        data-message-id="${file.message_id}"
+        data-added="${file.message_id}"
+        data-file-name="${escapeAttr(file.file_name)}"
+        data-open-message-id="${file.message_id}"
+        data-open-file-name="${escapeAttr(file.file_name)}"
+        data-open-source-id="${file.sourceId && file.sourceId !== 'me' ? escapeAttr(file.sourceId) : ''}"
+        data-omdb="${escapeAttr(JSON.stringify(movieData || {}))}">${movieCardContents(file, movieData)}</div>`;
 }
 
 /**
@@ -4883,6 +3470,7 @@ function setupEventListeners() {
     // Auth buttons
     elements.phoneBtn.addEventListener('click', submitPhoneNumber);
     elements.useQrBtn.addEventListener('click', beginQrLogin);
+    elements.qrBtn.addEventListener('click', beginQrLogin);
     elements.usePhoneBtn.addEventListener('click', () => showAuthStep('phone'));
     elements.codeBtn.addEventListener('click', submitAuthCode);
     elements.passwordBtn.addEventListener('click', submitPassword);
@@ -4899,23 +3487,38 @@ function setupEventListeners() {
         if (e.key === 'Enter') submitPassword();
     });
 
-    // Search is handled below in the search page section
-
-    // Sort (only if element exists)
-    elements.sortSelect?.addEventListener('change', (e) => {
-        currentSort = e.target.value;
-        renderMovieGrid();
-    });
-
-    // Movie grid click handling
-    elements.movieGrid.addEventListener('click', (e) => {
-        const card = e.target.closest('.movie-card');
-        if (card && !card.classList.contains('movie-card--skeleton')) {
-            const messageId = parseInt(card.dataset.messageId);
-            const fileName = card.dataset.fileName;
-            showDetailModal(messageId, fileName);
+    // Cards share one delegated click handler, including download actions.
+    document.addEventListener('keydown', event => {
+        const card = event.target.closest('.movie-card, .series-card, .source-card');
+        if (card && event.target === card && (event.key === 'Enter' || event.key === ' ')) {
+            event.preventDefault();
+            card.click();
+        }
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && elements.authScreen.style.display === 'none' && dialogStack.length === 0) {
+            event.preventDefault();
+            navigateTo('search');
         }
     });
+    document.getElementById('header-search-btn').addEventListener('click', () => navigateTo('search'));
+    document.getElementById('manage-sources-btn').addEventListener('click', () => navigateTo('sources'));
+    document.getElementById('empty-add-source-btn').addEventListener('click', openAddSourceModal);
+    document.querySelectorAll('[data-library-filter]').forEach(button => {
+        button.addEventListener('click', () => {
+            libraryFilter = button.dataset.libraryFilter;
+            document.querySelectorAll('[data-library-filter]').forEach(filter => {
+                const active = filter === button;
+                filter.classList.toggle('active', active);
+                filter.setAttribute('aria-pressed', String(active));
+            });
+            renderMovieGrid();
+        });
+    });
+    elements.sortSelect.addEventListener('change', () => {
+        librarySort = elements.sortSelect.value;
+        renderMovieGrid();
+    });
+    const searchShortcut = document.querySelector('.header-search kbd');
+    if (/Mac|iPhone|iPad/.test(navigator.platform)) searchShortcut.textContent = '⌘ K';
 
     // Hero thumbnails click handling
     elements.heroThumbnails?.addEventListener('click', (e) => {
@@ -4927,26 +3530,62 @@ function setupEventListeners() {
         }
     });
 
-    // Hero Play button → open detail modal
     elements.heroPlayBtn?.addEventListener('click', () => {
-        if (featuredMovieData?.file) {
-            showDetailModal(featuredMovieData.file.message_id, featuredMovieData.file.file_name);
-        }
+        const file = featuredMovieData?.file;
+        if (file) openPlayerScreen(file.message_id, file.file_name, file.sourceId || null, fileResume(file)?.position_secs || 0);
+    });
+    document.getElementById('hero-details-btn').addEventListener('click', () => {
+        const file = featuredMovieData?.file;
+        if (file) showDetailModal(file.message_id, file.file_name, file.sourceId || null);
+    });
+    reducedMotion.addEventListener('change', () => {
+        if (reducedMotion.matches) { stopHeroRotation(); setHeroTrailer([]); }
+        else startHeroRotation();
     });
 
     // Detail modal close
     document.getElementById('detail-modal-close')?.addEventListener('click', closeDetailModal);
     document.getElementById('detail-modal-backdrop')?.addEventListener('click', closeDetailModal);
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDetailModal(); });
+    document.addEventListener('keydown', event => {
+        const active = dialogStack.at(-1);
+        if (!active) return;
+        if (event.key === 'Escape') { event.preventDefault(); active.close(); }
+        if (event.key === 'Tab') {
+            const focusable = [...active.panel.querySelectorAll('button:not(:disabled), input:not(:disabled), select, [tabindex="0"]')]
+                .filter(item => item.getClientRects().length);
+            const first = focusable[0], last = focusable.at(-1);
+            if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+            else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+        }
+    });
 
     // Detail modal play button → launch VLC
     // Detail modal play button -> launch in-app player
     document.getElementById('detail-play-btn')?.addEventListener('click', () => {
-        if (detailModalFile) {
-            const { messageId, fileName, sourceIdOverride } = detailModalFile;
-            closeDetailModal();
-            openPlayerScreen(messageId, fileName, sourceIdOverride);
+        if (!detailModalFile) return;
+        const { messageId, fileName, sourceIdOverride } = detailModalFile;
+        // Read before closeDetailModal() clears it.
+        const startSeconds = detailResume?.position_secs || 0;
+        closeDetailModal();
+        openPlayerScreen(messageId, fileName, sourceIdOverride, startSeconds);
+    });
+
+    // Play from the beginning and forget the saved position.
+    document.getElementById('detail-restart-btn')?.addEventListener('click', async () => {
+        if (!detailModalFile) return;
+        const { messageId, fileName, sourceIdOverride } = detailModalFile;
+        const sourceId = resolveSourceId(messageId, sourceIdOverride);
+        try {
+            await invoke('clear_resume', {
+                messageId,
+                sourceId: sourceId !== 'me' ? sourceId : null
+            });
+        } catch (error) {
+            console.warn('Could not clear resume position:', error);
         }
+        await loadResumeEntries();
+        closeDetailModal();
+        openPlayerScreen(messageId, fileName, sourceIdOverride, 0);
     });
 
     // Detail modal download button
@@ -4957,17 +3596,6 @@ function setupEventListeners() {
         }
     });
 
-    elements.playerBackBtn?.addEventListener('click', closePlayerScreen);
-    elements.playerExternalBtn?.addEventListener('click', () => openCurrentInExternalPlayer('User requested external playback.'));
-    elements.playerDownloadBtn?.addEventListener('click', () => {
-        if (currentPlayerFile) {
-            downloadFile(currentPlayerFile.messageId, currentPlayerFile.fileName, currentPlayerFile.sourceId);
-        }
-    });
-    elements.playerErrorExternalBtn?.addEventListener('click', () => openCurrentInExternalPlayer('In-app fallback selected.'));
-    elements.playerRetryBtn?.addEventListener('click', () => {
-        if (currentPlayerFile) playInApp(currentPlayerFile);
-    });
     document.getElementById('refresh-analytics-btn')?.addEventListener('click', refreshStorageAnalytics);
     document.getElementById('export-sources-btn')?.addEventListener('click', exportSourcePack);
     const importInput = document.getElementById('import-sources-input');
@@ -4985,40 +3613,22 @@ function setupEventListeners() {
         }
     });
 
-    // Initialize the in-app player controller
-    startPlayerControls();
-
-    // Sidebar navigation
     elements.sidebarItems.forEach(item => {
-        item.addEventListener('click', () => {
-            const view = item.dataset.view;
+        item.addEventListener('click', () => navigateTo(item.dataset.view));
+    });
 
-            // Update active state
-            elements.sidebarItems.forEach(i => i.classList.remove('active'));
-            item.classList.add('active');
+    // "See all" toggles a carousel between its first screenful and the
+    // full set, keeping the rail scrollable without a separate page.
+    document.querySelectorAll('.section-see-all').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const row = document.getElementById(btn.dataset.target);
+            if (!row) return;
 
-            // Hide all views first
-            if (elements.searchView) elements.searchView.style.display = 'none';
-            if (elements.sourcesView) elements.sourcesView.style.display = 'none';
-            if (elements.settingsView) elements.settingsView.style.display = 'none';
-            if (elements.heroBanner) elements.heroBanner.style.display = 'none';
-            if (elements.allMoviesSection) elements.allMoviesSection.style.display = 'none';
-            const latestSection = document.getElementById('latest-releases-section');
-            if (latestSection) latestSection.style.display = 'none';
+            const expanded = row.classList.toggle('content-row--expanded');
+            btn.textContent = expanded ? 'Show less' : 'See all';
+            btn.setAttribute('aria-expanded', String(expanded));
 
-            // Show the selected view
-            if (view === 'search') {
-                elements.searchView.style.display = 'flex';
-                elements.searchInput?.focus();
-                renderSearchGrid(mediaFiles, 'Trending');
-            } else if (view === 'sources') {
-                elements.sourcesView.style.display = 'flex';
-                renderSourcesPage();
-            } else if (view === 'home') {
-                elements.heroBanner.style.display = 'block';
-                document.getElementById('all-movies-section').style.display = 'block';
-                if (latestSection) latestSection.style.display = 'block';
-            }
+            if (!expanded) row.scrollTo({ left: 0, behavior: 'smooth' });
         });
     });
 
@@ -5028,18 +3638,30 @@ function setupEventListeners() {
         clearTimeout(searchTimeout);
         const query = e.target.value.trim().toLowerCase();
 
-        searchTimeout = setTimeout(() => {
+        searchTimeout = setTimeout(async () => {
             if (!query) {
-                // Show trending when search is empty
-                renderSearchGrid(mediaFiles, 'Trending');
-            } else {
-                // Filter movies by title
-                const filtered = mediaFiles.filter(file => {
-                    const { title } = extractMovieTitle(file.file_name);
-                    return title.toLowerCase().includes(query) ||
-                        file.file_name.toLowerCase().includes(query);
-                });
-                renderSearchGrid(filtered, `Results for "${e.target.value.trim()}"`);
+                renderSearchGrid(mediaFiles, 'In your library');
+                return;
+            }
+
+            const raw = e.target.value.trim();
+
+            // Show what's already loaded straight away, then replace it with the
+            // server-side result, which reaches history we never paged in.
+            const local = mediaFiles.filter(file => {
+                const { title } = extractMovieTitle(file.file_name);
+                return title.toLowerCase().includes(query) ||
+                    file.file_name.toLowerCase().includes(query);
+            });
+            renderSearchGrid(local, `Results for "${raw}"`);
+
+            try {
+                const remote = deduplicateMediaFiles([...local, ...await searchFiles(raw)]);
+                // A newer keystroke may have landed while we were waiting.
+                if (elements.searchInput.value.trim() !== raw) return;
+                renderSearchGrid(remote, `Results for "${raw}"`);
+            } catch (error) {
+                console.error('Search error:', error);
             }
         }, 300);
     });
@@ -5051,9 +3673,6 @@ function setupEventListeners() {
     elements.sourceMoviesBack?.addEventListener('click', goBackToSourcesList);
 
     // Source selector change
-    elements.sourceSelect?.addEventListener('change', (e) => {
-        onSourceChange(e.target.value);
-    });
 
     // Add Source button
     elements.addSourceBtn?.addEventListener('click', openAddSourceModal);
@@ -5098,15 +3717,6 @@ function setupEventListeners() {
         }
     });
 
-    // Infinite scroll
-    document.querySelector('.movie-grid-container')?.addEventListener('scroll', (e) => {
-        const { scrollTop, scrollHeight, clientHeight } = e.target;
-        if (scrollTop + clientHeight >= scrollHeight - 200 && !isLoading) {
-            loadMediaFiles(true);
-        }
-    });
-
-
     // Theme toggle checkbox in settings
     elements.themeToggleCheckbox?.addEventListener('change', (e) => {
         const newTheme = e.target.checked ? 'dark' : 'light';
@@ -5130,6 +3740,8 @@ async function init() {
     initTheme();
 
     setupEventListeners();
+    installPosterFallbacks();
+    startDownloadProgressTracking();
 
     try {
         backendToken = await invoke('get_backend_token');

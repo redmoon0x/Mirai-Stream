@@ -1,6 +1,6 @@
 [package]
 name = "mirai-stream"
-version = "0.2.1"
+version = "0.2.2"
 description = "Mirai Stream - Your Cloud Cinema"
 authors = ["Deviprasad Shetty"]
 edition = "2021"
@@ -48,6 +48,12 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 # Async streaming
 async-stream = "0.3"
+
+[dev-dependencies]
+# RpcError is what the server's error names arrive in, and it is not re-exported
+# by grammers-client. Needed to build real InvocationError values in tests rather
+# than asserting against a stand-in.
+grammers-mtsender = "0.7.0"
 
 
 
