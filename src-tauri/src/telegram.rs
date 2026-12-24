@@ -37,15 +37,54 @@ impl ReconnectionPolicy for BackoffReconnect {
     }
 }
 
+/// Episode of the interactive login flow. One enum keeps impossible
+/// combinations out of the client: a code token without its phone, a password
+/// token while still waiting for a code, or a QR data-centre id mid-password.
+enum LoginPhase {
+    Idle,
+    AwaitingCode {
+        #[allow(dead_code)]
+        phone: String,
+        token: LoginToken,
+    },
+    AwaitingPassword(Box<PasswordToken>),
+    AwaitingQr { dc_id: i32 },
+}
+
+/// Telegram's default data-centre when a QR login has not migrated yet.
+const DEFAULT_QR_DC_ID: i32 = 2;
+
+impl LoginPhase {
+    fn qr_dc_id(&self) -> i32 {
+        match self {
+            LoginPhase::AwaitingQr { dc_id } => *dc_id,
+            _ => DEFAULT_QR_DC_ID,
+        }
+    }
+
+    fn code_token(&self) -> Result<&LoginToken, AppError> {
+        match self {
+            LoginPhase::AwaitingCode { token, .. } => Ok(token),
+            _ => Err(AppError::AuthRequired(
+                "No login token (restart auth)".into(),
+            )),
+        }
+    }
+
+    fn password_token(&self) -> Result<&PasswordToken, AppError> {
+        match self {
+            LoginPhase::AwaitingPassword(token) => Ok(token.as_ref()),
+            _ => Err(AppError::AuthRequired("No password token".into())),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TelegramClient {
     client: Arc<RwLock<Option<Client>>>,
     data_dir: PathBuf,
-    phone_number: Arc<RwLock<Option<String>>>,
-    login_token: Arc<RwLock<Option<LoginToken>>>, // Store the token object
-    password_token: Arc<RwLock<Option<PasswordToken>>>, // Store the 2FA token
+    login: Arc<RwLock<LoginPhase>>,
     session_path: Arc<RwLock<Option<PathBuf>>>,   // Path to save session
-    qr_dc_id: Arc<RwLock<i32>>,                   // DC currently handling QR authorization
 
     // OPTIMIZATION: Cache for get_me() result to avoid repeated API calls
     cached_me: Arc<RwLock<Option<User>>>,
@@ -480,11 +519,8 @@ impl TelegramClient {
         Self {
             client: Arc::new(RwLock::new(None)),
             data_dir,
-            phone_number: Arc::new(RwLock::new(None)),
-            login_token: Arc::new(RwLock::new(None)),
-            password_token: Arc::new(RwLock::new(None)),
+            login: Arc::new(RwLock::new(LoginPhase::Idle)),
             session_path: Arc::new(RwLock::new(None)),
-            qr_dc_id: Arc::new(RwLock::new(2)),
             cached_me: Arc::new(RwLock::new(None)),
             chat_cache: Arc::new(RwLock::new(HashMap::new())),
             message_cache: Arc::new(RwLock::new((VecDeque::new(), HashMap::new()))),
@@ -594,8 +630,10 @@ impl TelegramClient {
 
         match client.request_login_code(&phone).await {
             Ok(token) => {
-                *self.phone_number.write().await = Some(phone);
-                *self.login_token.write().await = Some(token);
+                *self.login.write().await = LoginPhase::AwaitingCode {
+                    phone,
+                    token,
+                };
                 Ok(AuthState {
                     success: true,
                     step: "code".to_string(),
@@ -647,6 +685,7 @@ impl TelegramClient {
         let is_bot = matches!(&auth.user, tl::enums::User::User(user) if user.bot);
         client.session().set_user(auth.user.id(), dc_id, is_bot);
         *self.client.write().await = Some(client);
+        *self.login.write().await = LoginPhase::Idle;
         self.save_session().await?;
         Ok(QrAuthState {
             success: true,
@@ -672,10 +711,14 @@ impl TelegramClient {
             .map_err(AppError::from)?;
         drop(client_guard);
         match result {
-            tl::enums::auth::LoginToken::Token(token) => Self::qr_scan_state(token),
+            tl::enums::auth::LoginToken::Token(token) => {
+                let dc_id = self.login.read().await.qr_dc_id();
+                *self.login.write().await = LoginPhase::AwaitingQr { dc_id };
+                Self::qr_scan_state(token)
+            }
             tl::enums::auth::LoginToken::Success(success) => {
                 let client = self.client.read().await.as_ref().cloned().ok_or(AppError::NotInitialized)?;
-                let dc_id = *self.qr_dc_id.read().await;
+                let dc_id = self.login.read().await.qr_dc_id();
                 self.finish_qr_login(client, success.authorization, dc_id).await
             }
             tl::enums::auth::LoginToken::MigrateTo(migrate) => {
@@ -685,7 +728,7 @@ impl TelegramClient {
     }
 
     async fn import_qr_token(&self, dc_id: i32, token: Vec<u8>) -> Result<QrAuthState, AppError> {
-        *self.qr_dc_id.write().await = dc_id;
+        *self.login.write().await = LoginPhase::AwaitingQr { dc_id };
         let path = self.session_path.read().await.clone().ok_or(AppError::InvalidInput("Session path unavailable".into()))?;
         let session = Session::load_file_or_create(path)?;
         // Grammers 0.7 selects the connection DC from the stored user.
@@ -722,16 +765,16 @@ impl TelegramClient {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
 
-        // Hold the lock during the async call
-        let token_guard = self.login_token.read().await;
-        let token = token_guard
-            .as_ref()
-            .ok_or(AppError::AuthRequired("No login token (restart auth)".into()))?;
+        // Hold the phase lock during the async call so a concurrent login step
+        // cannot move the flow out from under us.
+        let mut phase = self.login.write().await;
+        let token = phase.code_token()?;
 
         match client.sign_in(token, &code).await {
             Ok(_) => {
+                *phase = LoginPhase::Idle;
                 // Drop locks before saving session
-                drop(token_guard);
+                drop(phase);
                 drop(client_guard);
                 // Save session after successful sign-in
                 if let Err(e) = self.save_session().await {
@@ -744,11 +787,12 @@ impl TelegramClient {
                 })
             }
             Err(SignInError::PasswordRequired(token)) => {
-                *self.password_token.write().await = Some(token.clone());
+                let hint = token.hint().map(|s| s.to_string());
+                *phase = LoginPhase::AwaitingPassword(Box::new(token));
                 Ok(AuthState {
                     success: true,
                     step: "password".to_string(),
-                    error: token.hint().map(|s| s.to_string()),
+                    error: hint,
                 })
             }
             Err(e) => Ok(AuthState {
@@ -763,14 +807,15 @@ impl TelegramClient {
         let client_guard = self.client.read().await;
         let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
 
-        let token_guard = self.password_token.read().await;
-        let token = token_guard.as_ref().ok_or(AppError::AuthRequired("No password token".into()))?;
+        let mut phase = self.login.write().await;
+        let token = phase.password_token()?;
 
         // Clone the token as required
         match client.check_password(token.clone(), &password).await {
             Ok(_) => {
+                *phase = LoginPhase::Idle;
                 // Drop locks before saving session
-                drop(token_guard);
+                drop(phase);
                 drop(client_guard);
                 // Save session after successful 2FA
                 if let Err(e) = self.save_session().await {
@@ -1692,9 +1737,7 @@ impl TelegramClient {
         }
 
         *self.client.write().await = None;
-        *self.phone_number.write().await = None;
-        *self.login_token.write().await = None;
-        *self.password_token.write().await = None;
+        *self.login.write().await = LoginPhase::Idle;
         *self.cached_me.write().await = None;
         self.chat_cache.write().await.clear();
         self.thumb_cache.write().await.clear();
@@ -1801,5 +1844,21 @@ mod tests {
         assert_eq!(flood_wait_secs(&err), Some(31));
         assert_eq!(flood_wait_secs(&server_error("FLOOD_PREMIUM_WAIT_5")), Some(5));
         assert_eq!(flood_wait_secs(&server_error("FILE_ID_INVALID")), None);
+    }
+
+    #[test]
+    fn login_phase_rejects_wrong_step() {
+        for phase in [LoginPhase::Idle, LoginPhase::AwaitingQr { dc_id: 5 }] {
+            assert!(matches!(
+                phase.code_token(),
+                Err(AppError::AuthRequired(message)) if message.contains("No login token")
+            ));
+            assert!(matches!(
+                phase.password_token(),
+                Err(AppError::AuthRequired(message)) if message.contains("No password token")
+            ));
+        }
+        assert_eq!(LoginPhase::Idle.qr_dc_id(), DEFAULT_QR_DC_ID);
+        assert_eq!(LoginPhase::AwaitingQr { dc_id: 4 }.qr_dc_id(), 4);
     }
 }
