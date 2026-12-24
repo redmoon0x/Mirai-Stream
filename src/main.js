@@ -198,9 +198,10 @@ async function downloadFile(messageId, fileName, sourceId = null) {
         await refreshStorageAnalytics();
         console.log('Saved for offline viewing:', item.local_path);
     } catch (error) {
+        const message = errorMessage(error);
         // Cancelling is a user action, not a failure worth an alert.
-        if (!/cancel/i.test(String(error || ''))) {
-            showError(`Download failed: ${error}`);
+        if (!/cancel/i.test(message)) {
+            showError(`Download failed: ${message}`);
         }
     } finally {
         if (button) {
@@ -536,8 +537,45 @@ const elements = {
 // ===========================================
 
 // Stream URL remains HTTP for video players
-const { invoke, convertFileSrc } = window.__TAURI__.core;
+const { convertFileSrc } = window.__TAURI__.core;
+const tauriInvoke = window.__TAURI__.core.invoke;
 const { listen } = window.__TAURI__.event;
+
+/** Normalize an invoke rejection into a displayable string. */
+function errorMessage(error) {
+    if (error == null) return '';
+    if (typeof error === 'object' && error.message != null) return String(error.message);
+    return String(error);
+}
+
+/**
+ * Drop back to the login screen when the backend reports the Telegram session
+ * is no longer authorized, reusing logout's teardown.
+ */
+function handleAuthRequired(error) {
+    if (error?.code !== 'AUTH_REQUIRED') return;
+    if (!elements.authScreen || elements.authScreen.style.display !== 'none') return;
+    stopLiveLibrarySync();
+    stopHeroRotation();
+    cleanupIntervals();
+    stopQrLogin();
+    mediaFiles = [];
+    activeSourceId = 'me';
+    sourcesConfig = { version: 1, sources: [{ id: 'me', source_type: 'saved', name: 'Saved Messages', is_default: true }], active_source_id: 'me' };
+    elements.mainScreen.style.display = 'none';
+    elements.authScreen.style.display = 'block';
+    updateStatus('offline', 'Disconnected');
+    beginQrLogin();
+}
+
+const invoke = async (...args) => {
+    try {
+        return await tauriInvoke(...args);
+    } catch (error) {
+        handleAuthRequired(error);
+        throw error;
+    }
+};
 
 // ===========================================
 // OPTIMIZATION UTILITIES
@@ -654,7 +692,7 @@ function showError(message) {
     const target = elements.authScreen.style.display !== 'none'
         ? elements.authError : document.getElementById('app-toast');
     clearTimeout(toastTimer);
-    target.textContent = String(message);
+    target.textContent = errorMessage(message);
     target.style.display = 'block';
     toastTimer = setTimeout(() => { target.style.display = 'none'; }, 6000);
 }
@@ -2228,7 +2266,7 @@ async function beginQrLogin() {
             // dropped connection used to strand the user on a stale QR with no
             // way forward but restarting the app.
             if (qrFailures >= QR_MAX_FAILURES) {
-                showError(error || 'Connection error');
+                showError(errorMessage(error) || 'Connection error');
                 elements.qrStatus.textContent = 'Lost connection to Telegram. Try again or use your phone number.';
                 return;
             }
@@ -2256,7 +2294,7 @@ async function submitPhoneNumber() {
             showError(result.error || 'Failed to send phone number');
         }
     } catch (error) {
-        showError(error || 'Connection error');
+        showError(errorMessage(error) || 'Connection error');
     }
     setLoading(false);
 }
@@ -2284,7 +2322,7 @@ async function submitAuthCode() {
             showError(result.error || 'Invalid code');
         }
     } catch (error) {
-        showError(error || 'Connection error');
+        showError(errorMessage(error) || 'Connection error');
     }
     setLoading(false);
 }
@@ -2305,7 +2343,7 @@ async function submitPassword() {
             showError(result.error || 'Invalid password');
         }
     } catch (error) {
-        showError(error || 'Connection error');
+        showError(errorMessage(error) || 'Connection error');
     }
     setLoading(false);
 }
@@ -2332,7 +2370,7 @@ async function logout() {
         updateStatus('offline', 'Disconnected');
     } catch (error) {
         console.error('Logout failed:', error);
-        showError(error || 'Logout failed');
+        showError(errorMessage(error) || 'Logout failed');
     }
 }
 
@@ -3620,7 +3658,7 @@ function setupEventListeners() {
             const added = await importSourcePack(file);
             if (!added) showError('No new accessible sources were found in this pack');
         } catch (error) {
-            showError(error.message || String(error));
+            showError(errorMessage(error));
         } finally {
             importInput.value = '';
         }
