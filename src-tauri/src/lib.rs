@@ -454,6 +454,23 @@ pub fn run() {
             let resume_for_server = resume.clone();
             let app_handle = app.handle().clone();
 
+            // Bind the streaming server immediately, independent of Telegram
+            // init: the UI needs its port and token to start at all, and init
+            // can retry for a long time while offline. Handlers that reach an
+            // uninitialized client just fail the request.
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = server::start_server(
+                    client_server,
+                    server_token,
+                    resume_for_server,
+                    port_tx,
+                )
+                .await
+                {
+                    error!("Local streaming server failed to start: {}", e);
+                }
+            });
+
             tauri::async_runtime::spawn(async move {
                 // 1. Initialize the Telegram client, retrying with backoff. The
                 // app can launch before the network is up (or before a VPN has
@@ -488,28 +505,14 @@ pub fn run() {
                 // 3. Persist the session periodically. Grammers only syncs
                 // state in memory; without saving, update state and any
                 // data-centre migration are lost on exit.
-                tauri::async_runtime::spawn(async move {
-                    let mut ticker =
-                        tokio::time::interval(tokio::time::Duration::from_secs(60));
-                    ticker.tick().await; // the first tick fires immediately
-                    loop {
-                        ticker.tick().await;
-                        if let Err(e) = client_session.save_session().await {
-                            warn!("Failed to save Telegram session: {}", e);
-                        }
+                let mut ticker =
+                    tokio::time::interval(tokio::time::Duration::from_secs(60));
+                ticker.tick().await; // the first tick fires immediately
+                loop {
+                    ticker.tick().await;
+                    if let Err(e) = client_session.save_session().await {
+                        warn!("Failed to save Telegram session: {}", e);
                     }
-                });
-
-                // 4. Start Axum Server after client is ready
-                if let Err(e) = server::start_server(
-                    client_server,
-                    server_token,
-                    resume_for_server,
-                    port_tx,
-                )
-                .await
-                {
-                    error!("Local streaming server failed to start: {}", e);
                 }
             });
 

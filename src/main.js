@@ -3756,8 +3756,7 @@ async function init() {
     installPosterFallbacks();
     startDownloadProgressTracking();
 
-    // Wait for Telegram client to be initialized before requesting the local
-    // server's dynamically assigned port (the HTTP server binds after init).
+    // Wait for Telegram client to be initialized.
     console.log('Waiting for Telegram client to initialize...');
     try {
         const clientReady = await invoke('wait_for_client_ready');
