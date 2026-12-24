@@ -60,18 +60,7 @@ impl AppError {
     /// Map a grammers invocation failure, surfacing flood waits and stale file
     /// references as their own variants.
     pub fn from_invocation(err: InvocationError) -> Self {
-        if let Some(seconds) = crate::telegram::flood_wait_secs(&err) {
-            return Self::FloodWait { seconds };
-        }
-        if crate::telegram::is_stale_file_reference(&err) {
-            return Self::StaleFileReference(err.to_string());
-        }
-        match &err {
-            InvocationError::Rpc(_) => Self::Telegram(err.to_string()),
-            InvocationError::Read(_) | InvocationError::Dropped => {
-                Self::Network(err.to_string())
-            }
-        }
+        Self::from_invocation_with_prefix(err, "")
     }
 
     /// Same as [`AppError::from_invocation`], but keeps a context prefix on the
@@ -84,6 +73,16 @@ impl AppError {
             return Self::StaleFileReference(err.to_string());
         }
         let message = format!("{}{}", prefix, err);
+        // The session was revoked from another device, expired, or the account
+        // is gone: nothing but a fresh login recovers, so the UI must go there.
+        if err.is("AUTH_KEY_UNREGISTERED")
+            || err.is("AUTH_KEY_INVALID")
+            || err.is("SESSION_REVOKED")
+            || err.is("SESSION_EXPIRED")
+            || err.is("USER_DEACTIVATED*")
+        {
+            return Self::AuthRequired(message);
+        }
         match &err {
             InvocationError::Rpc(_) => Self::Telegram(message),
             InvocationError::Read(_) | InvocationError::Dropped => Self::Network(message),
@@ -162,6 +161,14 @@ mod tests {
         assert!(matches!(
             AppError::from(server_error("CHAT_PRIVATE")),
             AppError::Telegram(_)
+        ));
+        assert!(matches!(
+            AppError::from(server_error("AUTH_KEY_UNREGISTERED")),
+            AppError::AuthRequired(_)
+        ));
+        assert!(matches!(
+            AppError::from(server_error("SESSION_REVOKED")),
+            AppError::AuthRequired(_)
         ));
 
         let read = InvocationError::Read(grammers_mtsender::ReadError::Io(
