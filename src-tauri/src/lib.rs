@@ -7,11 +7,13 @@
 use rand::RngCore;
 use tauri::{Manager, State};
 
+mod error;
 mod imdb;
 mod progress;
 mod server;
 mod telegram;
 
+use error::AppError;
 use telegram::{
     AuthState, MediaFile, MediaSource, OfflineFile, QrAuthState, SourcesConfig,
     TelegramClient,
@@ -33,7 +35,7 @@ fn generate_backend_token() -> String {
 // ============================================================================
 
 #[tauri::command]
-async fn check_auth_state(client: State<'_, TelegramClient>) -> Result<AuthState, String> {
+async fn check_auth_state(client: State<'_, TelegramClient>) -> Result<AuthState, AppError> {
     if client.is_authorized().await {
         Ok(AuthState {
             success: true,
@@ -51,7 +53,7 @@ async fn check_auth_state(client: State<'_, TelegramClient>) -> Result<AuthState
 
 /// Wait until the Telegram client is initialized (with timeout)
 #[tauri::command]
-async fn wait_for_client_ready(client: State<'_, TelegramClient>) -> Result<bool, String> {
+async fn wait_for_client_ready(client: State<'_, TelegramClient>) -> Result<bool, AppError> {
     // Wait up to 10 seconds for client to be ready
     for _ in 0..100 {
         if client.is_initialized().await {
@@ -63,7 +65,7 @@ async fn wait_for_client_ready(client: State<'_, TelegramClient>) -> Result<bool
 }
 
 #[tauri::command]
-async fn send_phone(client: State<'_, TelegramClient>, phone: String) -> Result<AuthState, String> {
+async fn send_phone(client: State<'_, TelegramClient>, phone: String) -> Result<AuthState, AppError> {
     client.send_code(phone).await
 }
 
@@ -74,7 +76,7 @@ async fn download_offline(
     message_id: i32,
     source_id: Option<String>,
     file_name: String,
-) -> Result<OfflineFile, String> {
+) -> Result<OfflineFile, AppError> {
     use tauri::Emitter;
 
     // Relay byte counts to the UI while the download runs.
@@ -104,17 +106,17 @@ async fn download_offline(
 }
 
 #[tauri::command]
-async fn list_offline_files(client: State<'_, TelegramClient>) -> Result<Vec<OfflineFile>, String> {
+async fn list_offline_files(client: State<'_, TelegramClient>) -> Result<Vec<OfflineFile>, AppError> {
     client.list_offline_files().await
 }
 
 #[tauri::command]
-async fn start_qr_login(client: State<'_, TelegramClient>) -> Result<QrAuthState, String> {
+async fn start_qr_login(client: State<'_, TelegramClient>) -> Result<QrAuthState, AppError> {
     client.start_qr_login().await
 }
 
 #[tauri::command]
-async fn send_code(client: State<'_, TelegramClient>, code: String) -> Result<AuthState, String> {
+async fn send_code(client: State<'_, TelegramClient>, code: String) -> Result<AuthState, AppError> {
     client.sign_in(code).await
 }
 
@@ -122,12 +124,12 @@ async fn send_code(client: State<'_, TelegramClient>, code: String) -> Result<Au
 async fn send_password(
     client: State<'_, TelegramClient>,
     password: String,
-) -> Result<AuthState, String> {
+) -> Result<AuthState, AppError> {
     client.check_password(password).await
 }
 
 #[tauri::command]
-async fn get_user_me(client: State<'_, TelegramClient>) -> Result<serde_json::Value, String> {
+async fn get_user_me(client: State<'_, TelegramClient>) -> Result<serde_json::Value, AppError> {
     match client.get_me().await {
         Ok(username) => Ok(serde_json::json!({ "username": username })),
         Err(e) => Err(e),
@@ -139,7 +141,7 @@ async fn list_media(
     client: State<'_, TelegramClient>,
     offset_id: i32,
     limit: i32,
-) -> Result<Vec<MediaFile>, String> {
+) -> Result<Vec<MediaFile>, AppError> {
     // Cast limit carefully
     let limit = if limit < 0 { 50 } else { limit as usize };
     client.list_media(limit, offset_id).await
@@ -151,18 +153,18 @@ async fn search_media(
     query: String,
     source_id: Option<String>,
     limit: i32,
-) -> Result<Vec<MediaFile>, String> {
+) -> Result<Vec<MediaFile>, AppError> {
     let limit = if limit < 0 { 50 } else { limit as usize };
     client.search_media(query, source_id, limit).await
 }
 
 #[tauri::command]
-async fn get_backend_token(auth: State<'_, BackendAuth>) -> Result<String, String> {
+async fn get_backend_token(auth: State<'_, BackendAuth>) -> Result<String, AppError> {
     Ok(auth.token.clone())
 }
 
 #[tauri::command]
-async fn logout(client: State<'_, TelegramClient>) -> Result<(), String> {
+async fn logout(client: State<'_, TelegramClient>) -> Result<(), AppError> {
     client.logout().await
 }
 
@@ -172,7 +174,7 @@ async fn open_in_player(
     player: String,
     url: String,
     start_seconds: Option<i64>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     validate_stream_url(&url)?;
 
     let result = match player.as_str() {
@@ -206,30 +208,32 @@ async fn open_in_player(
             &url,
             start_seconds,
         ),
-        _ => return Err("Unknown player".to_string()),
+        _ => return Err(AppError::InvalidInput("Unknown player".to_string())),
     };
 
     match result {
         Ok(_) => Ok(()),
-        Err(e) => Err(format!("Failed to open player: {}", e)),
+        Err(e) => Err(AppError::Io(format!("Failed to open player: {}", e))),
     }
 }
 
-fn validate_stream_url(url: &str) -> Result<(), String> {
+fn validate_stream_url(url: &str) -> Result<(), AppError> {
     const PREFIX: &str = "http://127.0.0.1:8765/stream/";
 
     if !url.starts_with(PREFIX) || url.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
-        return Err("Only local Mirai Stream URLs can be opened".to_string());
+        return Err(AppError::InvalidInput(
+            "Only local Mirai Stream URLs can be opened".to_string(),
+        ));
     }
 
     let id = url[PREFIX.len()..]
         .split(['?', '#'])
         .next()
-        .ok_or("Invalid stream URL")?;
+        .ok_or(AppError::InvalidInput("Invalid stream URL".to_string()))?;
 
     id.parse::<i32>()
         .map(|_| ())
-        .map_err(|_| "Invalid stream URL".to_string())
+        .map_err(|_| AppError::InvalidInput("Invalid stream URL".to_string()))
 }
 
 fn launch_player(
@@ -298,13 +302,13 @@ fn launch_player(
 
 /// Get sources configuration
 #[tauri::command]
-async fn get_sources(client: State<'_, TelegramClient>) -> Result<SourcesConfig, String> {
+async fn get_sources(client: State<'_, TelegramClient>) -> Result<SourcesConfig, AppError> {
     client.get_sources().await
 }
 
 /// Save sources configuration
 #[tauri::command]
-async fn save_sources(client: State<'_, TelegramClient>, data: String) -> Result<bool, String> {
+async fn save_sources(client: State<'_, TelegramClient>, data: String) -> Result<bool, AppError> {
     client.save_sources(data).await
 }
 
@@ -315,7 +319,7 @@ async fn list_media_from_source(
     source_id: String,
     offset_id: i32,
     limit: i32,
-) -> Result<Vec<MediaFile>, String> {
+) -> Result<Vec<MediaFile>, AppError> {
     let limit = if limit < 0 { 50 } else { limit as usize };
     client
         .list_media_from_source(source_id, limit, offset_id)
@@ -327,7 +331,7 @@ async fn list_media_from_source(
 async fn search_chats(
     client: State<'_, TelegramClient>,
     query: String,
-) -> Result<Vec<MediaSource>, String> {
+) -> Result<Vec<MediaSource>, AppError> {
     client.search_chats(query).await
 }
 
@@ -335,7 +339,7 @@ async fn search_chats(
 #[tauri::command]
 async fn get_dialogs_with_media(
     client: State<'_, TelegramClient>,
-) -> Result<Vec<MediaSource>, String> {
+) -> Result<Vec<MediaSource>, AppError> {
     client.get_dialogs_with_media().await
 }
 
@@ -345,7 +349,7 @@ async fn search_all_media(
     client: State<'_, TelegramClient>,
     query: String,
     limit: i32,
-) -> Result<Vec<MediaFile>, String> {
+) -> Result<Vec<MediaFile>, AppError> {
     let limit = if limit <= 0 { 100 } else { limit as usize };
     client.search_all_media(query, limit).await
 }
@@ -375,7 +379,7 @@ async fn get_resume_position(
     resume: State<'_, progress::ResumeStore>,
     message_id: i32,
     source_id: Option<String>,
-) -> Result<Option<ResumeView>, String> {
+) -> Result<Option<ResumeView>, AppError> {
     let source = source_id.unwrap_or_else(|| "me".to_string());
     Ok(resume.get(&source, message_id).await.map(ResumeView::from))
 }
@@ -384,7 +388,7 @@ async fn get_resume_position(
 #[tauri::command]
 async fn list_resume(
     resume: State<'_, progress::ResumeStore>,
-) -> Result<Vec<ResumeView>, String> {
+) -> Result<Vec<ResumeView>, AppError> {
     Ok(resume.list().await.into_iter().map(ResumeView::from).collect())
 }
 
@@ -393,7 +397,7 @@ async fn clear_resume(
     resume: State<'_, progress::ResumeStore>,
     message_id: i32,
     source_id: Option<String>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let source = source_id.unwrap_or_else(|| "me".to_string());
     resume.clear(&source, message_id).await;
     Ok(())
@@ -404,14 +408,14 @@ async fn cancel_download(
     client: State<'_, TelegramClient>,
     message_id: i32,
     source_id: Option<String>,
-) -> Result<bool, String> {
+) -> Result<bool, AppError> {
     Ok(client.cancel_download(message_id, source_id).await)
 }
 
 #[tauri::command]
 async fn list_active_downloads(
     client: State<'_, TelegramClient>,
-) -> Result<Vec<telegram::ActiveDownload>, String> {
+) -> Result<Vec<telegram::ActiveDownload>, AppError> {
     Ok(client.list_active_downloads().await)
 }
 

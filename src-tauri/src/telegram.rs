@@ -1,3 +1,4 @@
+use crate::error::AppError;
 use grammers_client::types::media::Document;
 use grammers_client::types::photo_sizes::PhotoSize;
 use grammers_client::types::{Chat, LoginToken, Media, Message, PasswordToken, User};
@@ -174,7 +175,7 @@ fn file_ext(name: &str) -> String {
 }
 
 /// How long Telegram wants us to back off, if this error is a flood wait.
-fn flood_wait_secs(err: &InvocationError) -> Option<u32> {
+pub(crate) fn flood_wait_secs(err: &InvocationError) -> Option<u32> {
     match err {
         InvocationError::Rpc(rpc) if rpc.is("FLOOD_WAIT") || rpc.is("FLOOD_PREMIUM_WAIT") => {
             rpc.value
@@ -215,7 +216,7 @@ async fn handle_flood_wait(err: &InvocationError) -> bool {
 /// `value: 31`. That also collapses the multi-media spellings
 /// `FILE_REFERENCE_<n>_EXPIRED` / `_INVALID` onto the plain names, so a single
 /// `FILE_REFERENCE_*` prefix test covers every variant.
-fn is_stale_file_reference(err: &InvocationError) -> bool {
+pub(crate) fn is_stale_file_reference(err: &InvocationError) -> bool {
     err.is("FILE_REFERENCE_*") || err.is("FILEREF_UPGRADE_NEEDED")
 }
 
@@ -264,9 +265,9 @@ fn push_source(results: &mut Vec<MediaSource>, id: String, source_type: &str, na
 }
 
 impl TelegramClient {
-    fn downloads_path(&self) -> Result<PathBuf, String> {
+    fn downloads_path(&self) -> Result<PathBuf, AppError> {
         let path = self.data_dir.join("downloads");
-        std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&path)?;
         Ok(path)
     }
 
@@ -279,7 +280,7 @@ impl TelegramClient {
         // Optional sink for (downloaded, total) byte counts, so the UI can show
         // real progress instead of a frozen button.
         progress: Option<tokio::sync::mpsc::UnboundedSender<(i64, i64)>>,
-    ) -> Result<OfflineFile, String> {
+    ) -> Result<OfflineFile, AppError> {
         let source = source_id.clone().unwrap_or_else(|| "me".to_string());
         let key = format!("{}:{}", source, message_id);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -287,7 +288,7 @@ impl TelegramClient {
         {
             let mut downloads = self.downloads.write().await;
             if downloads.contains_key(&key) {
-                return Err("This file is already downloading".to_string());
+                return Err(AppError::InvalidInput("This file is already downloading".to_string()));
             }
             downloads.insert(
                 key.clone(),
@@ -319,7 +320,7 @@ impl TelegramClient {
         file_name: String,
         progress: Option<tokio::sync::mpsc::UnboundedSender<(i64, i64)>>,
         cancel: Arc<AtomicBool>,
-    ) -> Result<OfflineFile, String> {
+    ) -> Result<OfflineFile, AppError> {
         use tokio::io::{AsyncSeekExt, AsyncWriteExt};
         let source = source_id.unwrap_or_else(|| "me".to_string());
         let (file_size, _, _) = self.get_file_info(message_id, Some(source.clone())).await?;
@@ -332,19 +333,19 @@ impl TelegramClient {
         let part_path = final_path.with_extension(format!("{}part", final_path.extension().and_then(|x| x.to_str()).map(|x| format!("{x}.")).unwrap_or_default()));
         let mut offset = tokio::fs::metadata(&part_path).await.map(|m| m.len() as i64).unwrap_or(0);
         if offset > file_size {
-            tokio::fs::remove_file(&part_path).await.map_err(|e| e.to_string())?;
+            tokio::fs::remove_file(&part_path).await?;
             offset = 0;
         }
-        let mut output = tokio::fs::OpenOptions::new().create(true).write(true).open(&part_path).await.map_err(|e| e.to_string())?;
-        output.seek(std::io::SeekFrom::Start(offset as u64)).await.map_err(|e| e.to_string())?;
+        let mut output = tokio::fs::OpenOptions::new().create(true).write(true).open(&part_path).await?;
+        output.seek(std::io::SeekFrom::Start(offset as u64)).await?;
         const CHUNK_SIZE: i64 = 524_288;
         const PARALLEL_CHUNKS: i64 = 4;
         // Partial files are normally chunk-aligned. If an older/incomplete write is not,
         // truncate back to the last complete block so parallel requests never overlap.
         let aligned_offset = offset - (offset % CHUNK_SIZE);
         if aligned_offset != offset {
-            output.set_len(aligned_offset as u64).await.map_err(|e| e.to_string())?;
-            output.seek(std::io::SeekFrom::Start(aligned_offset as u64)).await.map_err(|e| e.to_string())?;
+            output.set_len(aligned_offset as u64).await?;
+            output.seek(std::io::SeekFrom::Start(aligned_offset as u64)).await?;
             offset = aligned_offset;
         }
 
@@ -357,7 +358,7 @@ impl TelegramClient {
             if cancel.load(Ordering::Relaxed) {
                 output.flush().await.ok();
                 // The .part file is kept so the download can resume later.
-                return Err("Download cancelled".to_string());
+                return Err(AppError::Cancelled);
             }
 
             let batch_start = offset;
@@ -371,19 +372,19 @@ impl TelegramClient {
                     let bytes = client
                         .stream_file_chunk(message_id, Some(source), chunk_offset, CHUNK_SIZE as i32)
                         .await?;
-                    Ok::<_, String>((chunk_offset, bytes))
+                    Ok::<_, AppError>((chunk_offset, bytes))
                 });
             }
             let mut chunks = Vec::new();
             while let Some(result) = tasks.join_next().await {
-                chunks.push(result.map_err(|e| e.to_string())??);
+                chunks.push(result.map_err(|e| AppError::Telegram(e.to_string()))??);
             }
             chunks.sort_by_key(|(chunk_offset, _)| *chunk_offset);
             for (chunk_offset, bytes) in chunks {
                 if chunk_offset != offset || bytes.is_empty() {
-                    return Err("Telegram returned an incomplete download block".into());
+                    return Err(AppError::Telegram("Telegram returned an incomplete download block".into()));
                 }
-                output.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                output.write_all(&bytes).await?;
                 offset += bytes.len() as i64;
             }
 
@@ -392,10 +393,10 @@ impl TelegramClient {
                 let _ = tx.send((offset, file_size));
             }
         }
-        if offset < file_size { return Err("Telegram returned an incomplete download".into()); }
-        output.flush().await.map_err(|e| e.to_string())?;
+        if offset < file_size { return Err(AppError::Telegram("Telegram returned an incomplete download".into())); }
+        output.flush().await?;
         drop(output);
-        tokio::fs::rename(&part_path, &final_path).await.map_err(|e| e.to_string())?;
+        tokio::fs::rename(&part_path, &final_path).await?;
         let item = OfflineFile {
             message_id,
             source_id: source,
@@ -404,7 +405,7 @@ impl TelegramClient {
             local_path: final_path.to_string_lossy().to_string(),
         };
         let metadata_path = final_path.with_extension(format!("{}mirai.json", final_path.extension().and_then(|x| x.to_str()).map(|x| format!("{x}.")).unwrap_or_default()));
-        tokio::fs::write(metadata_path, serde_json::to_vec(&item).map_err(|e| e.to_string())?).await.map_err(|e| e.to_string())?;
+        tokio::fs::write(metadata_path, serde_json::to_vec(&item).map_err(|e| AppError::Io(e.to_string()))?).await?;
         Ok(item)
     }
 
@@ -441,10 +442,10 @@ impl TelegramClient {
             .collect()
     }
 
-    pub async fn list_offline_files(&self) -> Result<Vec<OfflineFile>, String> {
+    pub async fn list_offline_files(&self) -> Result<Vec<OfflineFile>, AppError> {
         let mut result = Vec::new();
-        let mut entries = tokio::fs::read_dir(self.downloads_path()?).await.map_err(|e| e.to_string())?;
-        while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
+        let mut entries = tokio::fs::read_dir(self.downloads_path()?).await?;
+        while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
             if path.to_string_lossy().ends_with(".mirai.json") {
                 if let Ok(data) = tokio::fs::read(&path).await {
@@ -456,20 +457,20 @@ impl TelegramClient {
         }
         Ok(result)
     }
-    fn api_credentials() -> Result<(i32, String), String> {
+    fn api_credentials() -> Result<(i32, String), AppError> {
         let api_id = if let Some(id) = option_env!("RELEASE_API_ID") {
             id.parse()
-                .map_err(|_| "RELEASE_API_ID must be a valid integer")?
+                .map_err(|_| AppError::InvalidInput("RELEASE_API_ID must be a valid integer".into()))?
         } else {
             std::env::var("API_ID")
-                .map_err(|_| "API_ID environment variable not found")?
+                .map_err(|_| AppError::InvalidInput("API_ID environment variable not found".into()))?
                 .parse()
-                .map_err(|_| "API_ID must be a valid integer")?
+                .map_err(|_| AppError::InvalidInput("API_ID must be a valid integer".into()))?
         };
         let api_hash = option_env!("RELEASE_API_HASH")
             .map(str::to_string)
             .or_else(|| std::env::var("API_HASH").ok())
-            .ok_or("API_HASH environment variable not found")?;
+            .ok_or(AppError::InvalidInput("API_HASH environment variable not found".into()))?;
         Ok((api_id, api_hash))
     }
 
@@ -496,7 +497,7 @@ impl TelegramClient {
         self.data_dir.join(SESSION_FILE_NAME)
     }
 
-    pub async fn init(&self) -> Result<(), String> {
+    pub async fn init(&self) -> Result<(), AppError> {
         info!("Initializing Telegram Client...");
         let session_path = self.get_session_path();
         info!("Session path: {:?}", session_path);
@@ -506,7 +507,7 @@ impl TelegramClient {
         let (api_id, api_hash) = Self::api_credentials()?;
 
         let client = Client::connect(Config {
-            session: Session::load_file_or_create(&session_path).map_err(|e| e.to_string())?,
+            session: Session::load_file_or_create(&session_path)?,
             api_id,
             api_hash,
             params: InitParams {
@@ -534,10 +535,10 @@ impl TelegramClient {
             },
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| AppError::Network(e.to_string()))?;
 
         // Check if authorized
-        let authorized = client.is_authorized().await.map_err(|e| e.to_string())?;
+        let authorized = client.is_authorized().await?;
         info!("Client authorized: {}", authorized);
 
         *self.client.write().await = Some(client);
@@ -550,14 +551,14 @@ impl TelegramClient {
     /// Grammers only synchronises state into the in-memory session; the file is
     /// written solely by this call, so it has to run periodically to persist
     /// update state and any data-centre migration.
-    pub async fn save_session(&self) -> Result<(), String> {
+    pub async fn save_session(&self) -> Result<(), AppError> {
         let client_guard = self.client.read().await;
         if let Some(client) = client_guard.as_ref() {
             if let Some(path) = self.session_path.read().await.as_ref() {
                 client
                     .session()
                     .save_to_file(path)
-                    .map_err(|e| format!("Failed to save session: {}", e))?;
+                    .map_err(|e| AppError::Io(format!("Failed to save session: {}", e)))?;
 
                 // The session file holds the account's auth key.
                 #[cfg(unix)]
@@ -587,9 +588,9 @@ impl TelegramClient {
         self.client.read().await.is_some()
     }
 
-    pub async fn send_code(&self, phone: String) -> Result<AuthState, String> {
+    pub async fn send_code(&self, phone: String) -> Result<AuthState, AppError> {
         let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
 
         match client.request_login_code(&phone).await {
             Ok(token) => {
@@ -609,10 +610,10 @@ impl TelegramClient {
         }
     }
 
-    fn qr_scan_state(token: tl::types::auth::LoginToken) -> Result<QrAuthState, String> {
+    fn qr_scan_state(token: tl::types::auth::LoginToken) -> Result<QrAuthState, AppError> {
         let encoded = URL_SAFE_NO_PAD.encode(&token.token);
         let url = format!("tg://login?token={}", encoded);
-        let code = QrCode::new(url.as_bytes()).map_err(|e| e.to_string())?;
+        let code = QrCode::new(url.as_bytes()).map_err(|e| AppError::InvalidInput(e.to_string()))?;
         let svg = code
             .render::<svg::Color>()
             .min_dimensions(240, 240)
@@ -634,11 +635,13 @@ impl TelegramClient {
         client: Client,
         authorization: tl::enums::auth::Authorization,
         dc_id: i32,
-    ) -> Result<QrAuthState, String> {
+    ) -> Result<QrAuthState, AppError> {
         let auth = match authorization {
             tl::enums::auth::Authorization::Authorization(auth) => auth,
             tl::enums::auth::Authorization::SignUpRequired(_) => {
-                return Err("This account must be created in the official Telegram app first".into())
+                return Err(AppError::AuthRequired(
+                    "This account must be created in the official Telegram app first".into(),
+                ))
             }
         };
         let is_bot = matches!(&auth.user, tl::enums::User::User(user) if user.bot);
@@ -655,9 +658,9 @@ impl TelegramClient {
         })
     }
 
-    pub async fn start_qr_login(&self) -> Result<QrAuthState, String> {
+    pub async fn start_qr_login(&self) -> Result<QrAuthState, AppError> {
         let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
         let (api_id, api_hash) = Self::api_credentials()?;
         let result = client
             .invoke(&tl::functions::auth::ExportLoginToken {
@@ -666,12 +669,12 @@ impl TelegramClient {
                 except_ids: Vec::new(),
             })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(AppError::from)?;
         drop(client_guard);
         match result {
             tl::enums::auth::LoginToken::Token(token) => Self::qr_scan_state(token),
             tl::enums::auth::LoginToken::Success(success) => {
-                let client = self.client.read().await.as_ref().cloned().ok_or("Client not initialized")?;
+                let client = self.client.read().await.as_ref().cloned().ok_or(AppError::NotInitialized)?;
                 let dc_id = *self.qr_dc_id.read().await;
                 self.finish_qr_login(client, success.authorization, dc_id).await
             }
@@ -681,10 +684,10 @@ impl TelegramClient {
         }
     }
 
-    async fn import_qr_token(&self, dc_id: i32, token: Vec<u8>) -> Result<QrAuthState, String> {
+    async fn import_qr_token(&self, dc_id: i32, token: Vec<u8>) -> Result<QrAuthState, AppError> {
         *self.qr_dc_id.write().await = dc_id;
-        let path = self.session_path.read().await.clone().ok_or("Session path unavailable")?;
-        let session = Session::load_file_or_create(path).map_err(|e| e.to_string())?;
+        let path = self.session_path.read().await.clone().ok_or(AppError::InvalidInput("Session path unavailable".into()))?;
+        let session = Session::load_file_or_create(path)?;
         // Grammers 0.7 selects the connection DC from the stored user.
         // A temporary user entry lets us connect to Telegram's requested DC.
         session.set_user(0, dc_id, false);
@@ -696,11 +699,11 @@ impl TelegramClient {
             params: InitParams::default(),
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| AppError::Network(e.to_string()))?;
         let result = client
             .invoke(&tl::functions::auth::ImportLoginToken { token })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(AppError::from)?;
         match result {
             tl::enums::auth::LoginToken::Token(token) => {
                 *self.client.write().await = Some(client);
@@ -710,20 +713,20 @@ impl TelegramClient {
                 self.finish_qr_login(client, success.authorization, dc_id).await
             }
             tl::enums::auth::LoginToken::MigrateTo(_) => {
-                Err("Telegram requested an unexpected second data-center migration".into())
+                Err(AppError::Telegram("Telegram requested an unexpected second data-center migration".into()))
             }
         }
     }
 
-    pub async fn sign_in(&self, code: String) -> Result<AuthState, String> {
+    pub async fn sign_in(&self, code: String) -> Result<AuthState, AppError> {
         let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
 
         // Hold the lock during the async call
         let token_guard = self.login_token.read().await;
         let token = token_guard
             .as_ref()
-            .ok_or("No login token (restart auth)")?;
+            .ok_or(AppError::AuthRequired("No login token (restart auth)".into()))?;
 
         match client.sign_in(token, &code).await {
             Ok(_) => {
@@ -756,12 +759,12 @@ impl TelegramClient {
         }
     }
 
-    pub async fn check_password(&self, password: String) -> Result<AuthState, String> {
+    pub async fn check_password(&self, password: String) -> Result<AuthState, AppError> {
         let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
 
         let token_guard = self.password_token.read().await;
-        let token = token_guard.as_ref().ok_or("No password token")?;
+        let token = token_guard.as_ref().ok_or(AppError::AuthRequired("No password token".into()))?;
 
         // Clone the token as required
         match client.check_password(token.clone(), &password).await {
@@ -788,7 +791,7 @@ impl TelegramClient {
     }
 
     /// Get current user info (public API, returns username string)
-    pub async fn get_me(&self) -> Result<String, String> {
+    pub async fn get_me(&self) -> Result<String, AppError> {
         let user = self.get_cached_user().await?;
         Ok(user
             .username()
@@ -798,13 +801,13 @@ impl TelegramClient {
 
     /// Helper: Get Chat object by source ID (with caching)
     /// source_id can be "me" or a chat/channel ID
-    pub async fn get_chat_by_source_id(&self, source_id: &str) -> Result<Chat, String> {
+    pub async fn get_chat_by_source_id(&self, source_id: &str) -> Result<Chat, AppError> {
         // 1. Handle "me" (Saved Messages)
         if source_id == "me" {
             return Ok(Chat::User(self.get_cached_user().await?));
         }
 
-        let chat_id: i64 = source_id.parse().map_err(|_| "Invalid source ID")?;
+        let chat_id: i64 = source_id.parse().map_err(|_| AppError::InvalidInput("Invalid source ID".into()))?;
 
         // 2. Check cache first
         {
@@ -817,14 +820,14 @@ impl TelegramClient {
         // Both early returns above run without the client lock held, so this is
         // the only path that takes it — no nested read (see list_media_from_source).
         let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
 
         // 3. Search in dialogs
         // Note: This iterates dialogs to find the chat. For very large account usage,
         // we might need more efficient ways (like resolve_username if we had it, or get_entity)
         // But get_entity often requires access hash which we might not have reliably without dialogs.
         let mut dialogs = client.iter_dialogs();
-        while let Some(dialog) = dialogs.next().await.map_err(|e| e.to_string())? {
+        while let Some(dialog) = dialogs.next().await.map_err(AppError::from)? {
             let chat = dialog.chat();
             if chat.id() == chat_id {
                 // Found it! Cache and return
@@ -834,12 +837,12 @@ impl TelegramClient {
             }
         }
 
-        Err(format!("Chat not found for ID: {}", source_id))
+        Err(AppError::NotFound(format!("Chat not found for ID: {}", source_id)))
     }
 
     /// OPTIMIZATION: Get cached User object, fetching only if not cached
     /// Returns the cached User for internal use (avoids repeated API calls)
-    async fn get_cached_user(&self) -> Result<User, String> {
+    async fn get_cached_user(&self) -> Result<User, AppError> {
         // Check cache first
         {
             let cache_guard = self.cached_me.read().await;
@@ -850,8 +853,8 @@ impl TelegramClient {
 
         // Not cached, fetch from API
         let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
-        let me = client.get_me().await.map_err(|e| e.to_string())?;
+        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
+        let me = client.get_me().await?;
 
         // Store in cache
         {
@@ -872,9 +875,9 @@ impl TelegramClient {
         query: Option<&str>,
         offset_id: i32,
         limit: usize,
-    ) -> Result<Vec<MediaFile>, String> {
+    ) -> Result<Vec<MediaFile>, AppError> {
         let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
 
         let mut seen = std::collections::HashSet::new();
         let mut files: Vec<MediaFile> = Vec::new();
@@ -904,7 +907,7 @@ impl TelegramClient {
                         if handle_flood_wait(&e).await {
                             continue;
                         }
-                        return Err(e.to_string());
+                        return Err(e.into());
                     }
                 }
             }
@@ -918,14 +921,14 @@ impl TelegramClient {
     /// Await the next incoming message carrying playable media, and return the
     /// chat it landed in plus the file. This is Telegram's own push channel —
     /// the UI used to re-list every source every 20 seconds to spot new files.
-    pub async fn next_new_media(&self) -> Result<(String, MediaFile), String> {
+    pub async fn next_new_media(&self) -> Result<(String, MediaFile), AppError> {
         loop {
             // Clone the client out of the guard: `next_update` parks until
             // something arrives, and holding a read lock that long would block
             // logout (and, with a write-preferring RwLock, every other reader).
             let client = {
                 let guard = self.client.read().await;
-                guard.as_ref().cloned().ok_or("Client not initialized")?
+                guard.as_ref().cloned().ok_or(AppError::NotInitialized)?
             };
 
             match client.next_update().await {
@@ -946,7 +949,7 @@ impl TelegramClient {
                 Ok(_) => {}
                 Err(e) => {
                     if !handle_flood_wait(&e).await {
-                        return Err(e.to_string());
+                        return Err(e.into());
                     }
                 }
             }
@@ -954,7 +957,7 @@ impl TelegramClient {
     }
 
     // List "Saved Messages" media (OPTIMIZED: uses cached user)
-    pub async fn list_media(&self, limit: usize, offset_id: i32) -> Result<Vec<MediaFile>, String> {
+    pub async fn list_media(&self, limit: usize, offset_id: i32) -> Result<Vec<MediaFile>, AppError> {
         let me = Chat::User(self.get_cached_user().await?);
         self.collect_media(&me, None, offset_id, limit).await
     }
@@ -966,7 +969,7 @@ impl TelegramClient {
         query: String,
         source_id: Option<String>,
         limit: usize,
-    ) -> Result<Vec<MediaFile>, String> {
+    ) -> Result<Vec<MediaFile>, AppError> {
         let source = source_id.unwrap_or_else(|| "me".to_string());
         let chat = self.get_chat_by_source_id(&source).await?;
         self.collect_media(&chat, Some(&query), 0, limit).await
@@ -985,10 +988,10 @@ impl TelegramClient {
         &self,
         query: String,
         limit: usize,
-    ) -> Result<Vec<MediaFile>, String> {
+    ) -> Result<Vec<MediaFile>, AppError> {
         let client = {
             let guard = self.client.read().await;
-            guard.as_ref().cloned().ok_or("Client not initialized")?
+            guard.as_ref().cloned().ok_or(AppError::NotInitialized)?
         };
         let me = self.get_cached_user().await?;
 
@@ -1032,7 +1035,7 @@ impl TelegramClient {
                         if handle_flood_wait(&e).await {
                             continue;
                         }
-                        return Err(e.to_string());
+                        return Err(e.into());
                     }
                 }
             }
@@ -1044,7 +1047,7 @@ impl TelegramClient {
     /// Fetch a message by ID via the shared LRU cache, avoiding redundant
     /// Telegram API calls when the same message is looked up more than once
     /// (e.g. get_file_info followed by the first stream_file_chunk call).
-    async fn get_message_cached(&self, source: &str, chat: &Chat, message_id: i32) -> Result<Message, String> {
+    async fn get_message_cached(&self, source: &str, chat: &Chat, message_id: i32) -> Result<Message, AppError> {
         use std::time::Duration;
 
         let cache_key = format!("{}:{}", source, message_id);
@@ -1060,7 +1063,7 @@ impl TelegramClient {
         const MAX_RETRIES: u32 = 3;
         let fetched_msg = {
             let client_guard = self.client.read().await;
-            let client = client_guard.as_ref().ok_or("Client not initialized")?;
+            let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
 
             let mut retry_count = 0;
             loop {
@@ -1068,9 +1071,9 @@ impl TelegramClient {
                     Ok(msgs) => {
                         let message = msgs
                             .first()
-                            .ok_or("Message not found")?
+                            .ok_or(AppError::NotFound("Message not found".into()))?
                             .as_ref()
-                            .ok_or("Message was deleted")?;
+                            .ok_or(AppError::NotFound("Message was deleted".into()))?;
                         break message.clone();
                     }
                     Err(e) => {
@@ -1082,9 +1085,9 @@ impl TelegramClient {
                         }
                         retry_count += 1;
                         if retry_count >= MAX_RETRIES {
-                            return Err(format!(
-                                "Failed to get message after {} retries: {}",
-                                MAX_RETRIES, e
+                            return Err(AppError::from_invocation_with_prefix(
+                                e,
+                                &format!("Failed to get message after {} retries: ", MAX_RETRIES),
                             ));
                         }
                         warn!(
@@ -1132,7 +1135,7 @@ impl TelegramClient {
         source_id: Option<String>,
         offset: i64,
         limit: i32,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, AppError> {
         use std::time::Duration;
         use tokio::time::timeout;
 
@@ -1149,10 +1152,10 @@ impl TelegramClient {
         let msg = self.get_message_cached(&source, &chat, message_id).await?;
 
         let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
 
         // Get media from message
-        let media = msg.media().ok_or("No media in message")?;
+        let media = msg.media().ok_or(AppError::NotFound("No media in message".into()))?;
 
         // Log video info for debugging (only on first chunk to reduce log spam)
         if offset == 0 {
@@ -1236,7 +1239,7 @@ impl TelegramClient {
                             message_id, e
                         );
                         self.invalidate_message(&source, message_id).await;
-                        return Err(format!("Stale file reference: {}", e));
+                        return Err(AppError::StaleFileReference(e.to_string()));
                     }
                     consecutive_errors += 1;
                     if consecutive_errors >= MAX_RETRIES {
@@ -1244,7 +1247,7 @@ impl TelegramClient {
                             "Download error after {} retries at offset {}: {}",
                             MAX_RETRIES, offset, e
                         );
-                        return Err(format!("Download error: {}", e));
+                        return Err(AppError::from_invocation_with_prefix(e, "Download error: "));
                     }
                     warn!(
                         "Transient download error (retry {}): {}",
@@ -1262,7 +1265,7 @@ impl TelegramClient {
                             "Chunk download timed out after {} attempts at offset {}",
                             MAX_RETRIES, offset
                         );
-                        return Err("Chunk download timed out".to_string());
+                        return Err(AppError::Network("Chunk download timed out".to_string()));
                     }
                     warn!(
                         "Chunk download timeout (retry {}/{}), continuing...",
@@ -1293,7 +1296,7 @@ impl TelegramClient {
         &self,
         message_id: i32,
         source_id: Option<String>,
-    ) -> Result<(i64, String, Option<i32>), String> {
+    ) -> Result<(i64, String, Option<i32>), AppError> {
         let source = source_id.unwrap_or_else(|| "me".to_string());
         let chat = self.get_chat_by_source_id(&source).await?;
         let msg = self.get_message_cached(&source, &chat, message_id).await?;
@@ -1306,7 +1309,7 @@ impl TelegramClient {
                     .to_string(),
                 d.duration().map(|secs| secs.round() as i32),
             )),
-            _ => Err("Not a document".to_string()),
+            _ => Err(AppError::NotFound("Not a document".to_string())),
         }
     }
 
@@ -1315,7 +1318,7 @@ impl TelegramClient {
         &self,
         message_id: i32,
         source_id: Option<String>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, AppError> {
         let source = source_id.unwrap_or_else(|| "me".to_string());
         let cache_key = format!("{}:{}", source, message_id);
 
@@ -1332,16 +1335,16 @@ impl TelegramClient {
         // and `logout` take it for writing and would otherwise stall behind it.
         let client = {
             let guard = self.client.read().await;
-            guard.as_ref().cloned().ok_or("Client not initialized")?
+            guard.as_ref().cloned().ok_or(AppError::NotInitialized)?
         };
 
-        let media = msg.media().ok_or("No media in message")?;
+        let media = msg.media().ok_or(AppError::NotFound("No media in message".into()))?;
 
         let thumb_data = match media {
             grammers_client::types::Media::Document(ref doc) => {
                 let thumbs = doc.thumbs();
                 if thumbs.is_empty() {
-                    return Err("No thumbnails available".to_string());
+                    return Err(AppError::NotFound("No thumbnails available".to_string()));
                 }
 
                 // Select the best quality thumbnail: the most detailed one, but
@@ -1353,7 +1356,7 @@ impl TelegramClient {
                         PhotoSize::Progressive(s) => s.width * s.height,
                         _ => 0,
                     })
-                    .ok_or("No suitable thumbnail size found")?;
+                    .ok_or(AppError::NotFound("No suitable thumbnail size found".into()))?;
 
                 let downloadable =
                     grammers_client::types::Downloadable::PhotoSize(thumb.clone());
@@ -1386,20 +1389,20 @@ impl TelegramClient {
                                     message_id, e
                                 );
                                 self.invalidate_message(&source, message_id).await;
-                                return Err(format!("Stale file reference: {}", e));
+                                return Err(AppError::StaleFileReference(e.to_string()));
                             }
-                            return Err(format!("Download failed: {}", e));
+                            return Err(AppError::from_invocation_with_prefix(e, "Download failed: "));
                         }
                     }
                 }
 
                 if data.is_empty() {
-                    return Err("Failed to download thumbnail data".to_string());
+                    return Err(AppError::NotFound("Failed to download thumbnail data".to_string()));
                 }
 
                 data
             }
-            _ => return Err("Not a document".to_string()),
+            _ => return Err(AppError::NotFound("Not a document".to_string())),
         };
 
         // Bounded: enough thumbnails to cover a couple of screens of grid.
@@ -1416,16 +1419,16 @@ impl TelegramClient {
     }
 
     /// Get sources configuration from Telegram Saved Messages
-    pub async fn get_sources(&self) -> Result<SourcesConfig, String> {
+    pub async fn get_sources(&self) -> Result<SourcesConfig, AppError> {
         // Resolve the user before taking the client lock (see list_media_from_source).
         let me = self.get_cached_user().await?;
         let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
 
         // Search for the sources config message
         let mut messages = client.search_messages(me).query(SOURCES_MARKER).limit(1);
 
-        while let Some(msg) = messages.next().await.map_err(|e| e.to_string())? {
+        while let Some(msg) = messages.next().await.map_err(AppError::from)? {
             if let Some(text) = msg.text().strip_prefix(SOURCES_MARKER) {
                 match serde_json::from_str::<SourcesConfig>(text) {
                     Ok(config) => {
@@ -1453,17 +1456,17 @@ impl TelegramClient {
     }
 
     /// Save sources configuration to Telegram Saved Messages
-    pub async fn save_sources(&self, data: String) -> Result<bool, String> {
+    pub async fn save_sources(&self, data: String) -> Result<bool, AppError> {
         // Resolve the user before taking the client lock (see list_media_from_source).
         let me = self.get_cached_user().await?;
         let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or("Client not initialized")?;
+        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
 
         // Find existing sources message
         let mut existing_msg_id: Option<i32> = None;
         let mut messages = client.search_messages(&me).query(SOURCES_MARKER).limit(1);
 
-        while let Some(msg) = messages.next().await.map_err(|e| e.to_string())? {
+        while let Some(msg) = messages.next().await.map_err(AppError::from)? {
             if msg.text().starts_with(SOURCES_MARKER) {
                 existing_msg_id = Some(msg.id());
                 break;
@@ -1477,9 +1480,9 @@ impl TelegramClient {
             let msgs = client
                 .get_messages_by_id(&me, &[msg_id])
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(AppError::from)?;
             if let Some(Some(msg)) = msgs.first() {
-                msg.edit(full_message).await.map_err(|e| e.to_string())?;
+                msg.edit(full_message).await.map_err(AppError::from)?;
                 info!("Sources config updated");
                 return Ok(true);
             }
@@ -1490,7 +1493,7 @@ impl TelegramClient {
         client
             .send_message(&me, full_message)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(AppError::from)?;
         info!("Sources config saved");
         Ok(true)
     }
@@ -1501,7 +1504,7 @@ impl TelegramClient {
         source_id: String,
         limit: usize,
         offset_id: i32,
-    ) -> Result<Vec<MediaFile>, String> {
+    ) -> Result<Vec<MediaFile>, AppError> {
         // Resolve the chat before taking the client lock: `get_chat_by_source_id`
         // acquires the same lock, and tokio's RwLock is write-preferring, so a
         // nested read deadlocks if a writer (logout/init) is queued in between.
@@ -1523,10 +1526,10 @@ impl TelegramClient {
     /// `resolve_username` on whatever the user typed — the docs warn it is
     /// "expensive to call, and can quickly cause long flood waits" — and then
     /// walked the whole dialog list on top.
-    pub async fn search_chats(&self, query: String) -> Result<Vec<MediaSource>, String> {
+    pub async fn search_chats(&self, query: String) -> Result<Vec<MediaSource>, AppError> {
         let client = {
             let guard = self.client.read().await;
-            guard.as_ref().cloned().ok_or("Client not initialized")?
+            guard.as_ref().cloned().ok_or(AppError::NotInitialized)?
         };
 
         let query = query.trim().trim_start_matches('@').to_string();
@@ -1540,7 +1543,7 @@ impl TelegramClient {
                 limit: 20,
             })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(AppError::from)?;
 
         let found = match found {
             tl::enums::contacts::Found::Found(found) => found,
@@ -1574,11 +1577,11 @@ impl TelegramClient {
     }
 
     /// Get all dialogs that have video media (for discover functionality)
-    pub async fn get_dialogs_with_media(&self) -> Result<Vec<MediaSource>, String> {
+    pub async fn get_dialogs_with_media(&self) -> Result<Vec<MediaSource>, AppError> {
         // Clone the client so the scan and the probes do not hold the lock open.
         let client = {
             let guard = self.client.read().await;
-            guard.as_ref().cloned().ok_or("Client not initialized")?
+            guard.as_ref().cloned().ok_or(AppError::NotInitialized)?
         };
 
         // Gather the candidate chats first; nothing here touches the network
@@ -1587,7 +1590,7 @@ impl TelegramClient {
         let mut dialogs = client.iter_dialogs();
         let max_dialogs = 50; // Limit for performance
 
-        while let Some(dialog) = dialogs.next().await.map_err(|e| e.to_string())? {
+        while let Some(dialog) = dialogs.next().await.map_err(AppError::from)? {
             if candidates.len() >= max_dialogs {
                 break;
             }
@@ -1669,22 +1672,22 @@ impl TelegramClient {
         Ok(results)
     }
 
-    pub async fn logout(&self) -> Result<(), String> {
+    pub async fn logout(&self) -> Result<(), AppError> {
         let client = {
             let guard = self.client.read().await;
             guard.as_ref().cloned()
         };
 
         if let Some(client) = client {
-            if client.is_authorized().await.map_err(|e| e.to_string())? {
-                client.sign_out().await.map_err(|e| e.to_string())?;
+            if client.is_authorized().await? {
+                client.sign_out().await?;
             }
         }
 
         if let Some(path) = self.session_path.read().await.clone() {
             if path.exists() {
                 std::fs::remove_file(&path)
-                    .map_err(|e| format!("Failed to remove session file: {}", e))?;
+                    .map_err(|e| AppError::Io(format!("Failed to remove session file: {}", e)))?;
             }
         }
 

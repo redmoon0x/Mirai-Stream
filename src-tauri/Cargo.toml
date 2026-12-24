@@ -24,6 +24,9 @@ reqwest = { version = "0.11", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# Typed command errors
+thiserror = "2"
+
 # Async runtime (minimal feature set for Tauri + Axum)
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "fs", "io-util"] }
 

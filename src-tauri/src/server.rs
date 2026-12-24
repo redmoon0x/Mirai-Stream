@@ -225,7 +225,7 @@ async fn fetch_chunk_resilient(
             Err(e) => {
                 attempt += 1;
                 if attempt >= MAX_ATTEMPTS {
-                    return (offset, limit as i64, Err(e));
+                    return (offset, limit as i64, Err(e.to_string()));
                 }
                 let backoff =
                     std::time::Duration::from_millis((250u64 << attempt.min(4)).min(4_000));
