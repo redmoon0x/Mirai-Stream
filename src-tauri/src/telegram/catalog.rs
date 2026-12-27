@@ -1,11 +1,54 @@
 use super::{handle_flood_wait, media_file, push_source, TelegramClient};
 use crate::error::AppError;
-use grammers_client::types::{Chat, Media, User};
-use grammers_client::Update;
+use grammers_client::media::Media;
+use grammers_client::peer::{Peer, User};
+use grammers_client::Client;
+use grammers_session::types::{PeerId, PeerInfo, PeerRef};
+use grammers_session::Session as _;
 use grammers_tl_types as tl;
+use moka::future::Cache as AsyncCache;
+use std::time::Duration;
 use tracing::{info, warn};
 
-#[derive(serde::Serialize, Debug)]
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct CatalogKey {
+    source: String,
+    query: Option<String>,
+    offset_id: i32,
+    limit: usize,
+}
+
+/// Short-lived cache of media listing/search pages. The UI calls the same page
+/// repeatedly while switching views and adding sources; this keeps it local.
+#[derive(Clone)]
+pub(crate) struct CatalogCache {
+    pages: AsyncCache<CatalogKey, Vec<MediaFile>>,
+}
+
+impl CatalogCache {
+    pub fn new() -> Self {
+        Self {
+            pages: AsyncCache::builder()
+                .max_capacity(256)
+                .time_to_live(Duration::from_secs(30))
+                .build(),
+        }
+    }
+
+    pub fn invalidate_all(&self) {
+        self.pages.invalidate_all();
+    }
+}
+
+/// Cached sources config plus the id of its Saved Messages message, so saving
+/// does not need to search Telegram for the marker every time.
+#[derive(Default)]
+pub(crate) struct SourcesState {
+    pub config: Option<SourcesConfig>,
+    pub message_id: Option<i32>,
+}
+
+#[derive(serde::Serialize, Debug, Clone)]
 pub struct MediaFile {
     pub message_id: i32,
     pub file_name: String,
@@ -25,7 +68,7 @@ const SOURCES_MARKER: &str = "MIRAI_SOURCES::";
 /// Media source (chat/channel/group to fetch movies from)
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct MediaSource {
-    pub id: String,          // Chat ID ("me" for saved messages, or numeric ID)
+    pub id: String,          // Peer ID ("me" for saved messages, or Bot API dialog ID)
     pub source_type: String, // "saved", "channel", "group", "user"
     pub name: String,        // Display name
     pub is_default: bool,    // Whether this is the default source
@@ -49,101 +92,124 @@ const MEDIA_FILTERS: [tl::enums::MessagesFilter; 2] = [
     tl::enums::MessagesFilter::InputMessagesFilterDocument,
 ];
 
+/// Reference to our own Saved Messages chat.
+fn saved_messages_ref() -> PeerRef {
+    PeerId::self_user().to_ambient_ref()
+}
+
+async fn collect_media_for_filter(
+    client: Client,
+    peer: PeerRef,
+    query: Option<String>,
+    offset_id: i32,
+    limit: usize,
+    filter: tl::enums::MessagesFilter,
+) -> Result<Vec<MediaFile>, AppError> {
+    let mut search = client.search_messages(peer).filter(filter).limit(limit);
+    if let Some(query) = query {
+        search = search.query(&query);
+    }
+    if offset_id > 0 {
+        search = search.offset_id(offset_id);
+    }
+
+    let mut files = Vec::new();
+    loop {
+        match search.next().await {
+            Ok(Some(msg)) => {
+                if let Some(Media::Document(doc)) = msg.media() {
+                    if let Some(file) = media_file(msg.id(), &doc) {
+                        files.push(file);
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                if handle_flood_wait(&e).await {
+                    continue;
+                }
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(files)
+}
+
 impl TelegramClient {
     /// Collect playable media from a chat, letting Telegram filter server-side.
-    /// One search per entry in `MEDIA_FILTERS`, merged newest-first, because a
-    /// movie may be posted either as a video or as a plain file attachment.
+    /// The video and document searches run concurrently and are merged
+    /// newest-first, because a movie may be posted either as a video or as a
+    /// plain file attachment.
     async fn collect_media(
         &self,
-        chat: &Chat,
+        peer: PeerRef,
         query: Option<&str>,
         offset_id: i32,
         limit: usize,
     ) -> Result<Vec<MediaFile>, AppError> {
-        let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
+        let client = self.client_snapshot()?;
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for filter in MEDIA_FILTERS {
+            let client = client.clone();
+            let query = query.map(str::to_string);
+            tasks.spawn(collect_media_for_filter(
+                client, peer, query, offset_id, limit, filter,
+            ));
+        }
 
         let mut seen = std::collections::HashSet::new();
         let mut files: Vec<MediaFile> = Vec::new();
 
-        for filter in MEDIA_FILTERS {
-            let mut search = client.search_messages(chat).filter(filter).limit(limit);
-            if let Some(query) = query {
-                search = search.query(query);
-            }
-            if offset_id > 0 {
-                search = search.offset_id(offset_id);
-            }
-
-            loop {
-                match search.next().await {
-                    Ok(Some(msg)) => {
-                        if let Some(Media::Document(doc)) = msg.media() {
-                            if let Some(file) = media_file(msg.id(), &doc) {
-                                if seen.insert(file.message_id) {
-                                    files.push(file);
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        if handle_flood_wait(&e).await {
-                            continue;
-                        }
-                        return Err(e.into());
-                    }
+        while let Some(joined) = tasks.join_next().await {
+            let part = joined.map_err(|e| AppError::Telegram(e.to_string()))??;
+            for file in part {
+                if seen.insert(file.message_id) {
+                    files.push(file);
                 }
             }
         }
 
-        files.sort_unstable_by(|a, b| b.message_id.cmp(&a.message_id));
+        files.sort_unstable_by_key(|file| std::cmp::Reverse(file.message_id));
         files.truncate(limit);
         Ok(files)
     }
 
-    /// Await the next incoming message carrying playable media, and return the
-    /// chat it landed in plus the file. This is Telegram's own push channel â€”
-    /// the UI used to re-list every source every 20 seconds to spot new files.
-    pub async fn next_new_media(&self) -> Result<(String, MediaFile), AppError> {
-        loop {
-            // Clone the client out of the guard: `next_update` parks until
-            // something arrives, and holding a read lock that long would block
-            // logout (and, with a write-preferring RwLock, every other reader).
-            let client = {
-                let guard = self.client.read().await;
-                guard.as_ref().cloned().ok_or(AppError::NotInitialized)?
-            };
-
-            match client.next_update().await {
-                Ok(Update::NewMessage(msg)) => {
-                    if let Some(Media::Document(doc)) = msg.media() {
-                        if let Some(file) = media_file(msg.id(), &doc) {
-                            // Saved Messages is our own user chat; report it under
-                            // the "me" id the rest of the app addresses it by.
-                            let chat_id = msg.chat().id();
-                            let source = match self.get_cached_user().await {
-                                Ok(me) if me.id() == chat_id => "me".to_string(),
-                                _ => chat_id.to_string(),
-                            };
-                            return Ok((source, file));
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    if !handle_flood_wait(&e).await {
-                        return Err(e.into());
-                    }
-                }
-            }
-        }
+    async fn collect_media_cached(
+        &self,
+        cache_source: String,
+        peer: PeerRef,
+        query: Option<String>,
+        offset_id: i32,
+        limit: usize,
+    ) -> Result<Vec<MediaFile>, AppError> {
+        let key = CatalogKey {
+            source: cache_source,
+            query: query.clone(),
+            offset_id,
+            limit,
+        };
+        let this = self.clone();
+        self.catalog_cache
+            .pages
+            .try_get_with(key, async move {
+                this.collect_media(peer, query.as_deref(), offset_id, limit)
+                    .await
+            })
+            .await
+            .map_err(|e| (*e).clone())
     }
 
-    // List "Saved Messages" media (OPTIMIZED: uses cached user)
+    // List "Saved Messages" media
     pub async fn list_media(&self, limit: usize, offset_id: i32) -> Result<Vec<MediaFile>, AppError> {
-        let me = Chat::User(self.get_cached_user().await?);
-        self.collect_media(&me, None, offset_id, limit).await
+        self.collect_media_cached(
+            "me".to_string(),
+            saved_messages_ref(),
+            None,
+            offset_id,
+            limit,
+        )
+        .await
     }
 
     /// Server-side search within a source. Unlike filtering the already-loaded
@@ -155,8 +221,9 @@ impl TelegramClient {
         limit: usize,
     ) -> Result<Vec<MediaFile>, AppError> {
         let source = source_id.unwrap_or_else(|| "me".to_string());
-        let chat = self.get_chat_by_source_id(&source).await?;
-        self.collect_media(&chat, Some(&query), 0, limit).await
+        let peer = self.resolve_source_peer(&source).await?;
+        self.collect_media_cached(source, peer, Some(query), 0, limit)
+            .await
     }
 
     /// Search the whole account in one request, instead of one search per source.
@@ -173,54 +240,66 @@ impl TelegramClient {
         query: String,
         limit: usize,
     ) -> Result<Vec<MediaFile>, AppError> {
-        let client = {
-            let guard = self.client.read().await;
-            guard.as_ref().cloned().ok_or(AppError::NotInitialized)?
-        };
+        let client = self.client_snapshot()?;
         let me = self.get_cached_user().await?;
+        let my_id = me.id();
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for filter in MEDIA_FILTERS {
+            let client = client.clone();
+            let query = query.clone();
+            tasks.spawn(async move {
+                let mut files = Vec::new();
+                let mut search = client
+                    .search_all_messages()
+                    .query(&query)
+                    .filter(filter)
+                    .limit(limit);
+
+                loop {
+                    match search.next().await {
+                        Ok(Some(msg)) => {
+                            let Some(Media::Document(doc)) = msg.media() else {
+                                continue;
+                            };
+                            let Some(mut file) = media_file(msg.id(), &doc) else {
+                                continue;
+                            };
+
+                            let peer_id = msg.peer_id();
+                            let source = if my_id == peer_id {
+                                "me".to_string()
+                            } else {
+                                peer_id.to_string()
+                            };
+                            file.source_id = Some(source);
+                            files.push(file);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            if handle_flood_wait(&e).await {
+                                continue;
+                            }
+                            return Err(e.into());
+                        }
+                    }
+                }
+                Ok::<_, AppError>(files)
+            });
+        }
 
         let mut files = Vec::new();
         let mut seen = std::collections::HashSet::new();
-
-        for filter in MEDIA_FILTERS {
-            let mut search = client
-                .search_all_messages()
-                .query(&query)
-                .filter(filter)
-                .limit(limit);
-
-            loop {
-                match search.next().await {
-                    Ok(Some(msg)) => {
-                        let Some(Media::Document(doc)) = msg.media() else {
-                            continue;
-                        };
-                        let Some(mut file) = media_file(msg.id(), &doc) else {
-                            continue;
-                        };
-
-                        let chat_id = msg.chat().id();
-                        let source = if me.id() == chat_id {
-                            "me".to_string()
-                        } else {
-                            chat_id.to_string()
-                        };
-
-                        // The video and document filters overlap for some files.
-                        if !seen.insert(format!("{}:{}", source, file.message_id)) {
-                            continue;
-                        }
-
-                        file.source_id = Some(source);
-                        files.push(file);
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        if handle_flood_wait(&e).await {
-                            continue;
-                        }
-                        return Err(e.into());
-                    }
+        while let Some(joined) = tasks.join_next().await {
+            let part = joined.map_err(|e| AppError::Telegram(e.to_string()))??;
+            for file in part {
+                let key = format!(
+                    "{}:{}",
+                    file.source_id.as_deref().unwrap_or(""),
+                    file.message_id
+                );
+                if seen.insert(key) {
+                    files.push(file);
                 }
             }
         }
@@ -230,10 +309,12 @@ impl TelegramClient {
 
     /// Get sources configuration from Telegram Saved Messages
     pub async fn get_sources(&self) -> Result<SourcesConfig, AppError> {
-        // Resolve the user before taking the client lock (see list_media_from_source).
-        let me = self.get_cached_user().await?;
-        let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
+        if let Some(config) = self.sources_state.read().await.config.clone() {
+            return Ok(config);
+        }
+
+        let client = self.client_snapshot()?;
+        let me = saved_messages_ref();
 
         // Search for the sources config message
         let mut messages = client.search_messages(me).query(SOURCES_MARKER).limit(1);
@@ -243,6 +324,10 @@ impl TelegramClient {
                 match serde_json::from_str::<SourcesConfig>(text) {
                     Ok(config) => {
                         info!("Loaded sources config: {} sources", config.sources.len());
+                        *self.sources_state.write().await = SourcesState {
+                            config: Some(config.clone()),
+                            message_id: Some(msg.id()),
+                        };
                         return Ok(config);
                     }
                     Err(e) => {
@@ -253,7 +338,7 @@ impl TelegramClient {
         }
 
         // Return default config with just Saved Messages
-        Ok(SourcesConfig {
+        let default_config = SourcesConfig {
             version: 1,
             sources: vec![MediaSource {
                 id: "me".to_string(),
@@ -262,49 +347,63 @@ impl TelegramClient {
                 is_default: true,
             }],
             active_source_id: "me".to_string(),
-        })
+        };
+        *self.sources_state.write().await = SourcesState {
+            config: Some(default_config.clone()),
+            message_id: None,
+        };
+        Ok(default_config)
     }
 
     /// Save sources configuration to Telegram Saved Messages
     pub async fn save_sources(&self, data: String) -> Result<bool, AppError> {
-        // Resolve the user before taking the client lock (see list_media_from_source).
-        let me = self.get_cached_user().await?;
-        let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
+        let client = self.client_snapshot()?;
+        let me = saved_messages_ref();
+        let parsed = serde_json::from_str::<SourcesConfig>(&data).ok();
 
-        // Find existing sources message
-        let mut existing_msg_id: Option<i32> = None;
-        let mut messages = client.search_messages(&me).query(SOURCES_MARKER).limit(1);
+        let (mut msg_id, cached_config) = {
+            let state = self.sources_state.read().await;
+            (state.message_id, state.config.clone())
+        };
 
-        while let Some(msg) = messages.next().await.map_err(AppError::from)? {
-            if msg.text().starts_with(SOURCES_MARKER) {
-                existing_msg_id = Some(msg.id());
-                break;
+        // Find the existing sources message once; later saves reuse its id.
+        if msg_id.is_none() {
+            let mut messages = client.search_messages(me).query(SOURCES_MARKER).limit(1);
+            while let Some(msg) = messages.next().await.map_err(AppError::from)? {
+                if msg.text().starts_with(SOURCES_MARKER) {
+                    msg_id = Some(msg.id());
+                    break;
+                }
             }
         }
 
         let full_message = format!("{}{}", SOURCES_MARKER, data);
 
-        if let Some(msg_id) = existing_msg_id {
-            info!("Editing existing sources config (id: {})", msg_id);
-            let msgs = client
-                .get_messages_by_id(&me, &[msg_id])
-                .await
-                .map_err(AppError::from)?;
-            if let Some(Some(msg)) = msgs.first() {
-                msg.edit(full_message).await.map_err(AppError::from)?;
+        match msg_id {
+            Some(id) => {
+                info!("Editing existing sources config (id: {})", id);
+                client
+                    .edit_message(me, id, full_message)
+                    .await
+                    .map_err(AppError::from)?;
                 info!("Sources config updated");
-                return Ok(true);
+            }
+            None => {
+                info!("Creating new sources config message");
+                let sent = client
+                    .send_message(me, full_message)
+                    .await
+                    .map_err(AppError::from)?;
+                msg_id = Some(sent.id());
+                info!("Sources config saved");
             }
         }
 
-        // Send new message
-        info!("Creating new sources config message");
-        client
-            .send_message(&me, full_message)
-            .await
-            .map_err(AppError::from)?;
-        info!("Sources config saved");
+        *self.sources_state.write().await = SourcesState {
+            config: parsed.or(cached_config),
+            message_id: msg_id,
+        };
+        self.catalog_cache.invalidate_all();
         Ok(true)
     }
 
@@ -315,11 +414,10 @@ impl TelegramClient {
         limit: usize,
         offset_id: i32,
     ) -> Result<Vec<MediaFile>, AppError> {
-        // Resolve the chat before taking the client lock: `get_chat_by_source_id`
-        // acquires the same lock, and tokio's RwLock is write-preferring, so a
-        // nested read deadlocks if a writer (logout/init) is queued in between.
-        let chat = self.get_chat_by_source_id(&source_id).await?;
-        let files = self.collect_media(&chat, None, offset_id, limit).await?;
+        let peer = self.resolve_source_peer(&source_id).await?;
+        let files = self
+            .collect_media_cached(source_id.clone(), peer, None, offset_id, limit)
+            .await?;
 
         info!(
             "Listed {} media files from source {}",
@@ -333,14 +431,11 @@ impl TelegramClient {
     ///
     /// `contacts.search` covers both the account's contacts and its dialogs,
     /// which is what "add a source" needs. The previous implementation called
-    /// `resolve_username` on whatever the user typed â€” the docs warn it is
-    /// "expensive to call, and can quickly cause long flood waits" â€” and then
+    /// `resolve_username` on whatever the user typed — the docs warn it is
+    /// "expensive to call, and can quickly cause long flood waits" — and then
     /// walked the whole dialog list on top.
     pub async fn search_chats(&self, query: String) -> Result<Vec<MediaSource>, AppError> {
-        let client = {
-            let guard = self.client.read().await;
-            guard.as_ref().cloned().ok_or(AppError::NotInitialized)?
-        };
+        let client = self.client_snapshot()?;
 
         let query = query.trim().trim_start_matches('@').to_string();
         if query.is_empty() {
@@ -349,6 +444,8 @@ impl TelegramClient {
 
         let found = client
             .invoke(&tl::functions::contacts::Search {
+                broadcasts: true,
+                bots: false,
                 q: query.clone(),
                 limit: 20,
             })
@@ -364,22 +461,36 @@ impl TelegramClient {
         };
 
         let mut results: Vec<MediaSource> = Vec::new();
+        let mut peers_to_cache: Vec<PeerInfo> = Vec::new();
 
-        // Raw TL chats convert back through grammers so the ids match the ones
-        // `get_chat_by_source_id` compares against elsewhere.
         for raw in found.chats {
-            let chat = Chat::from_raw(raw);
+            let chat = Peer::from_raw(&client, raw);
             let source_type = match &chat {
-                Chat::User(_) => "user",
-                Chat::Group(_) => "group",
-                Chat::Channel(_) => "channel",
+                Peer::User(_) => "user",
+                Peer::Group(_) => "group",
+                Peer::Channel(_) | Peer::Community(_) => "channel",
             };
-            push_source(&mut results, chat.id().to_string(), source_type, chat.name());
+            let name = chat.name().unwrap_or_default().to_string();
+            push_source(&mut results, chat.id().to_string(), source_type, &name);
+            peers_to_cache.push(PeerInfo::from(&chat));
         }
 
         for raw in found.users {
-            let user = User::from_raw(raw);
-            push_source(&mut results, user.id().to_string(), "user", user.first_name());
+            let user = User::from_raw(&client, raw);
+            let name = user.first_name().unwrap_or_default().to_string();
+            push_source(&mut results, user.id().to_string(), "user", &name);
+            peers_to_cache.push(PeerInfo::from(&user));
+        }
+
+        // Raw contacts.search bypasses the client's automatic peer caching, so
+        // persist the access hashes explicitly; otherwise a newly added source
+        // could not be resolved after restart.
+        let peer_ids: Vec<PeerId> = peers_to_cache.iter().map(|peer| peer.id()).collect();
+        self.peer_directory.record_peers(peer_ids).await;
+        if let Ok(session) = self.session_arc() {
+            if let Err(e) = session.cache_peers(peers_to_cache).await {
+                warn!("Failed to cache searched peers: {}", e);
+            }
         }
 
         info!("Found {} chats matching '{}'", results.len(), query);
@@ -388,55 +499,49 @@ impl TelegramClient {
 
     /// Get all dialogs that have video media (for discover functionality)
     pub async fn get_dialogs_with_media(&self) -> Result<Vec<MediaSource>, AppError> {
-        // Clone the client so the scan and the probes do not hold the lock open.
-        let client = {
-            let guard = self.client.read().await;
-            guard.as_ref().cloned().ok_or(AppError::NotInitialized)?
-        };
+        let client = self.client_snapshot()?;
 
         // Gather the candidate chats first; nothing here touches the network
         // beyond the dialog iterator itself.
         let mut candidates = Vec::new();
         let mut dialogs = client.iter_dialogs();
         let max_dialogs = 50; // Limit for performance
+        let mut discovered_peers = Vec::new();
 
         while let Some(dialog) = dialogs.next().await.map_err(AppError::from)? {
             if candidates.len() >= max_dialogs {
                 break;
             }
 
-            // `Dialog::chat` borrows from the dialog, which is dropped at the
-            // end of this iteration; the probe task needs an owned copy.
-            let chat = dialog.chat().clone();
-            let (id, source_type, name) = match &chat {
-                grammers_client::types::Chat::User(u) => {
-                    // Skip bots and self
-                    if u.is_bot() {
-                        continue;
-                    }
-                    (
-                        u.id().to_string(),
-                        "user".to_string(),
-                        u.first_name().to_string(),
-                    )
+            let peer = dialog.peer().clone();
+            let peer_id = peer.id();
+            if let Peer::User(u) = &peer {
+                // Skip bots and self
+                if u.is_bot() || u.is_self() {
+                    continue;
                 }
-                grammers_client::types::Chat::Group(g) => (
-                    g.id().to_string(),
-                    "group".to_string(),
-                    g.title().to_string(),
-                ),
-                grammers_client::types::Chat::Channel(c) => (
-                    c.id().to_string(),
-                    "channel".to_string(),
-                    c.title().to_string(),
-                ),
-            };
+            }
 
-            candidates.push((id, source_type, name, chat));
+            let source_type = match &peer {
+                Peer::User(_) => "user",
+                Peer::Group(_) => "group",
+                Peer::Channel(_) | Peer::Community(_) => "channel",
+            }
+            .to_string();
+            let id = peer_id.to_string();
+            let name = peer.name().unwrap_or_default().to_string();
+            let peer_ref = dialog.peer_ref();
+
+            discovered_peers.push(peer_id);
+            candidates.push((id, source_type, name, peer_ref));
+        }
+
+        if !discovered_peers.is_empty() {
+            self.peer_directory.record_peers(discovered_peers).await;
         }
 
         // Ask Telegram whether each chat holds any video at all, rather than
-        // scanning recent messages â€” a movie channel with recent chatter used to
+        // scanning recent messages — a movie channel with recent chatter used to
         // read as empty. Probing serially made this take tens of seconds and
         // invited flood waits, so run a bounded number at once.
         const CONCURRENT_PROBES: usize = 6;
@@ -446,13 +551,13 @@ impl TelegramClient {
 
         loop {
             while probes.len() < CONCURRENT_PROBES {
-                let Some((id, source_type, name, chat)) = pending.next() else {
+                let Some((id, source_type, name, peer_ref)) = pending.next() else {
                     break;
                 };
                 let client = client.clone();
                 probes.spawn(async move {
                     let has_video = client
-                        .search_messages(chat)
+                        .search_messages(peer_ref)
                         .filter(tl::enums::MessagesFilter::InputMessagesFilterVideo)
                         .limit(1)
                         .next()

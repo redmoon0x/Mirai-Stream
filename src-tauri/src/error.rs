@@ -7,7 +7,7 @@
 use grammers_client::InvocationError;
 
 /// All failures that can cross the Tauri boundary.
-#[derive(Debug, PartialEq, thiserror::Error)]
+#[derive(Debug, PartialEq, Clone, thiserror::Error)]
 pub enum AppError {
     #[error("Client not initialized")]
     NotInitialized,
@@ -85,7 +85,13 @@ impl AppError {
         }
         match &err {
             InvocationError::Rpc(_) => Self::Telegram(message),
-            InvocationError::Read(_) | InvocationError::Dropped => Self::Network(message),
+            InvocationError::Io(_)
+            | InvocationError::Transport(_)
+            | InvocationError::Session(_)
+            | InvocationError::Deserialize(_)
+            | InvocationError::Dropped(_)
+            | InvocationError::InvalidDc
+            | InvocationError::Authentication(_) => Self::Network(message),
         }
     }
 }
@@ -171,8 +177,9 @@ mod tests {
             AppError::AuthRequired(_)
         ));
 
-        let read = InvocationError::Read(grammers_mtsender::ReadError::Io(
-            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"),
+        let read = InvocationError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
         ));
         assert!(matches!(AppError::from(read), AppError::Network(_)));
     }

@@ -1,71 +1,64 @@
 mod auth;
 mod catalog;
+mod connection;
 mod downloads;
 mod media;
+mod peers;
+mod transfer;
 
 use crate::error::AppError;
 use auth::LoginPhase;
+use catalog::{CatalogCache, SourcesState};
+use connection::ConnectionActor;
 use downloads::DownloadHandle;
-use grammers_client::types::media::Document;
-use grammers_client::types::{Chat, Message, User};
-use grammers_client::{Client, Config, InitParams, InvocationError, ReconnectionPolicy};
-use grammers_session::Session;
-use std::collections::{HashMap, VecDeque};
-use std::ops::ControlFlow;
+use grammers_client::media::Document;
+use grammers_client::message::Message;
+use grammers_client::peer::User;
+use grammers_client::{Client, InvocationError};
+use grammers_session::storages::SqliteSession;
+use grammers_session::types::PeerRef;
+use moka::future::Cache as AsyncCache;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
+use transfer::ChunkCache;
 
 pub use auth::{AuthState, QrAuthState};
 pub use catalog::{MediaFile, MediaSource, SourcesConfig};
+pub use connection::NewMediaEvent;
 pub use downloads::{ActiveDownload, OfflineFile};
-
-// API credentials will be loaded from .env
-const SESSION_FILE_NAME: &str = "teledrive.session";
-
-/// Grammers' `FixedReconnect` stops for good once its attempt count is spent,
-/// which kills a long-lived desktop session after a few seconds of network loss
-/// (laptop sleep, Wi-Fi switch, VPN toggle). Back off exponentially, cap the
-/// delay, and never give up: the client recovers whenever the network does.
-struct BackoffReconnect;
-
-static BACKOFF: BackoffReconnect = BackoffReconnect;
-
-impl ReconnectionPolicy for BackoffReconnect {
-    fn should_retry(&self, attempts: usize) -> ControlFlow<(), Duration> {
-        let secs = 1u64 << attempts.min(5);
-        ControlFlow::Continue(Duration::from_secs(secs.min(30)))
-    }
-}
+pub use peers::PeerDirectory;
 
 #[derive(Clone)]
 pub struct TelegramClient {
-    client: Arc<RwLock<Option<Client>>>,
+    conn: Arc<ConnectionActor>,
     data_dir: PathBuf,
     login: Arc<RwLock<LoginPhase>>,
-    session_path: Arc<RwLock<Option<PathBuf>>>,   // Path to save session
 
-    // OPTIMIZATION: Cache for get_me() result to avoid repeated API calls
+    // Cached get_me() result to avoid repeated API calls.
     cached_me: Arc<RwLock<Option<User>>>,
+    // Resolved source_id -> PeerRef, so streaming chunks do not hit the session DB.
+    chat_cache: Arc<RwLock<HashMap<String, PeerRef>>>,
+    peer_directory: PeerDirectory,
 
-    // OPTIMIZATION: Cache for chat lookups by ID (used in list_media_from_source)
-    chat_cache: Arc<RwLock<HashMap<i64, Chat>>>,
+    // Shared 512 KiB block cache; a single-flight AsyncCache keeps concurrent
+    // range requests from duplicating Telegram fetches.
+    chunk_cache: ChunkCache,
 
-    // OPTIMIZATION: Cache for message lookups during streaming (source:msg_id -> Message)
-    // Uses VecDeque for LRU ordering, HashMap for O(1) lookup
-    // Entries carry the time they were fetched: a Message pins the document's
-    // file_reference, which Telegram expires after a while.
-    message_cache: Arc<RwLock<(VecDeque<String>, HashMap<String, (Instant, Message)>)>>,
+    // Message lookups during streaming, keyed "source:msg_id". A Message pins the
+    // document's file_reference, which Telegram expires after a while, hence TTL.
+    message_cache: AsyncCache<String, Message>,
 
-    // OPTIMIZATION: decoded thumbnail bytes, keyed by "source:message_id".
-    // Scrolling the grid asks for the same thumbs repeatedly and every miss is a
-    // Telegram round-trip plus a file download.
-    thumb_cache: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    // Decoded thumbnail bytes, keyed by "source:message_id", byte-bounded.
+    thumb_cache: AsyncCache<String, Vec<u8>>,
 
-    // In-flight offline downloads, keyed by "source:message_id". Holds the
-    // cancellation flag so a download can be stopped from the UI.
+    // Catalog page cache and cached sources config (stored in Saved Messages).
+    catalog_cache: CatalogCache,
+    sources_state: Arc<RwLock<SourcesState>>,
+
+    // In-flight offline downloads, keyed by "source:message_id".
     downloads: Arc<RwLock<HashMap<String, DownloadHandle>>>,
 }
 
@@ -93,8 +86,6 @@ pub(crate) fn flood_wait_secs(err: &InvocationError) -> Option<u32> {
 /// Sleep out a flood wait, or return false if this error isn't one (or the wait
 /// is longer than we're willing to hold a request open for).
 async fn handle_flood_wait(err: &InvocationError) -> bool {
-    // ponytail: 60s ceiling; anything longer is a rate-limited account, not a
-    // blip, and the user is better served by an error than a frozen player.
     match flood_wait_secs(err) {
         Some(secs) if secs <= 60 => {
             warn!("FLOOD_WAIT: sleeping {}s before retry", secs);
@@ -118,7 +109,7 @@ async fn handle_flood_wait(err: &InvocationError) -> bool {
 ///
 /// The wildcard is deliberate. `RpcError::is` accepts one `*` (a trailing one
 /// means "starts with"), and grammers strips the numeric suffix when parsing a
-/// server error message â€” `FLOOD_WAIT_31` becomes name `FLOOD_WAIT` with
+/// server error message — `FLOOD_WAIT_31` becomes name `FLOOD_WAIT` with
 /// `value: 31`. That also collapses the multi-media spellings
 /// `FILE_REFERENCE_<n>_EXPIRED` / `_INVALID` onto the plain names, so a single
 /// `FILE_REFERENCE_*` prefix test covers every variant.
@@ -127,9 +118,9 @@ pub(crate) fn is_stale_file_reference(err: &InvocationError) -> bool {
 }
 
 /// Build a `MediaFile` from a document, or `None` if it isn't something we can play.
-fn media_file(message_id: i32, doc: &Document) -> Option<MediaFile> {
+pub(crate) fn media_file(message_id: i32, doc: &Document) -> Option<MediaFile> {
     let mime = doc.mime_type().unwrap_or("");
-    let name = doc.name();
+    let name = doc.name().unwrap_or("");
 
     let playable = mime.starts_with("video")
         || mime.starts_with("audio")
@@ -141,7 +132,7 @@ fn media_file(message_id: i32, doc: &Document) -> Option<MediaFile> {
     Some(MediaFile {
         message_id,
         file_name: name.to_string(),
-        file_size: doc.size(),
+        file_size: doc.size().unwrap_or(0) as i64,
         mime_type: if mime.is_empty() {
             "application/octet-stream".to_string()
         } else {
@@ -192,103 +183,52 @@ impl TelegramClient {
         // Best effort: a failure here surfaces on the first write that matters.
         let _ = std::fs::create_dir_all(&data_dir);
         Self {
-            client: Arc::new(RwLock::new(None)),
+            conn: Arc::new(ConnectionActor::new(data_dir.clone())),
             data_dir,
             login: Arc::new(RwLock::new(LoginPhase::Idle)),
-            session_path: Arc::new(RwLock::new(None)),
             cached_me: Arc::new(RwLock::new(None)),
             chat_cache: Arc::new(RwLock::new(HashMap::new())),
-            message_cache: Arc::new(RwLock::new((VecDeque::new(), HashMap::new()))),
-            thumb_cache: Arc::new(RwLock::new(HashMap::new())),
+            peer_directory: PeerDirectory::new(),
+            chunk_cache: ChunkCache::new(),
+            message_cache: AsyncCache::builder()
+                .max_capacity(512)
+                .time_to_live(std::time::Duration::from_secs(10 * 60))
+                .build(),
+            thumb_cache: AsyncCache::builder()
+                .weigher(|_key, value: &Vec<u8>| value.len().clamp(1, u32::MAX as usize) as u32)
+                .max_capacity(32 * 1024 * 1024)
+                .time_to_live(std::time::Duration::from_secs(24 * 60 * 60))
+                .build(),
+            catalog_cache: CatalogCache::new(),
+            sources_state: Arc::new(RwLock::new(SourcesState::default())),
             downloads: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    fn get_session_path(&self) -> PathBuf {
-        self.data_dir.join(SESSION_FILE_NAME)
+    pub fn subscribe_new_media(&self) -> tokio::sync::broadcast::Receiver<NewMediaEvent> {
+        self.conn.subscribe()
+    }
+
+    pub(crate) fn client_snapshot(&self) -> Result<Client, AppError> {
+        self.conn.client()
+    }
+
+    pub(crate) fn session_arc(&self) -> Result<Arc<SqliteSession>, AppError> {
+        self.conn.session()
+    }
+
+    pub(crate) fn clear_connections(&self) {
+        self.conn.clear();
     }
 
     pub async fn init(&self) -> Result<(), AppError> {
-        info!("Initializing Telegram Client...");
-        let session_path = self.get_session_path();
-        info!("Session path: {:?}", session_path);
-
-        // Use compile-time environment variables for release builds,
-        // fallback to runtime environment variables for local developers
-        let (api_id, api_hash) = Self::api_credentials()?;
-
-        let client = Client::connect(Config {
-            session: Session::load_file_or_create(&session_path)?,
-            api_id,
-            api_hash,
-            params: InitParams {
-                // Identify this app in Telegram's "Active Sessions" list instead
-                // of showing up as an anonymous device.
-                device_model: "Desktop".to_string(),
-                system_version: std::env::consts::OS.to_string(),
-                app_version: env!("CARGO_PKG_VERSION").to_string(),
-                lang_code: "en".to_string(),
-                system_lang_code: "en".to_string(),
-                // Pick up anything posted while the app was closed; without this
-                // those messages are silently dropped.
-                catch_up: true,
-                // Grammers sleeps automatically on flood waits up to this many
-                // seconds, and retries once. Keep it below the per-chunk stream
-                // timeout (45s) so an automatic sleep can never be cancelled
-                // mid-wait by our own timeout; anything longer surfaces to
-                // `handle_flood_wait`.
-                flood_sleep_threshold: 30,
-                // One consumer drains updates (`watch_for_new_media`); a bounded
-                // queue keeps a burst of channel posts from growing memory.
-                update_queue_limit: Some(1000),
-                reconnection_policy: &BACKOFF,
-                ..Default::default()
-            },
-        })
-        .await
-        .map_err(|e| AppError::Network(e.to_string()))?;
-
-        // Check if authorized
-        let authorized = client.is_authorized().await?;
-        info!("Client authorized: {}", authorized);
-
-        *self.client.write().await = Some(client);
-        *self.session_path.write().await = Some(session_path);
-        Ok(())
-    }
-
-    /// Save the current session to disk.
-    ///
-    /// Grammers only synchronises state into the in-memory session; the file is
-    /// written solely by this call, so it has to run periodically to persist
-    /// update state and any data-centre migration.
-    pub async fn save_session(&self) -> Result<(), AppError> {
-        let client_guard = self.client.read().await;
-        if let Some(client) = client_guard.as_ref() {
-            if let Some(path) = self.session_path.read().await.as_ref() {
-                client
-                    .session()
-                    .save_to_file(path)
-                    .map_err(|e| AppError::Io(format!("Failed to save session: {}", e)))?;
-
-                // The session file holds the account's auth key.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-                }
-            }
-        }
-        Ok(())
+        let (api_id, _) = Self::api_credentials()?;
+        self.conn.init(api_id).await
     }
 
     pub async fn is_authorized(&self) -> bool {
-        if let Some(client) = self.client.read().await.as_ref() {
-            match client.is_authorized().await {
-                Ok(auth) => auth,
-                Err(_) => false,
-            }
+        if let Ok(client) = self.client_snapshot() {
+            client.is_authorized().await.unwrap_or_default()
         } else {
             false
         }
@@ -296,7 +236,7 @@ impl TelegramClient {
 
     /// Check if client has been initialized (connected to Telegram)
     pub async fn is_initialized(&self) -> bool {
-        self.client.read().await.is_some()
+        self.conn.is_initialized()
     }
 
     /// Get current user info (public API, returns username string)
@@ -308,69 +248,16 @@ impl TelegramClient {
             .unwrap_or_else(|| "Unknown".to_string()))
     }
 
-    /// Helper: Get Chat object by source ID (with caching)
-    /// source_id can be "me" or a chat/channel ID
-    pub async fn get_chat_by_source_id(&self, source_id: &str) -> Result<Chat, AppError> {
-        // 1. Handle "me" (Saved Messages)
-        if source_id == "me" {
-            return Ok(Chat::User(self.get_cached_user().await?));
+    /// Get cached User object, fetching only if not cached
+    pub(crate) async fn get_cached_user(&self) -> Result<User, AppError> {
+        if let Some(user) = self.cached_me.read().await.clone() {
+            return Ok(user);
         }
 
-        let chat_id: i64 = source_id.parse().map_err(|_| AppError::InvalidInput("Invalid source ID".into()))?;
-
-        // 2. Check cache first
-        {
-            let cache = self.chat_cache.read().await;
-            if let Some(chat) = cache.get(&chat_id) {
-                return Ok(chat.clone());
-            }
-        }
-
-        // Both early returns above run without the client lock held, so this is
-        // the only path that takes it â€” no nested read (see list_media_from_source).
-        let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
-
-        // 3. Search in dialogs
-        // Note: This iterates dialogs to find the chat. For very large account usage,
-        // we might need more efficient ways (like resolve_username if we had it, or get_entity)
-        // But get_entity often requires access hash which we might not have reliably without dialogs.
-        let mut dialogs = client.iter_dialogs();
-        while let Some(dialog) = dialogs.next().await.map_err(AppError::from)? {
-            let chat = dialog.chat();
-            if chat.id() == chat_id {
-                // Found it! Cache and return
-                let mut cache = self.chat_cache.write().await;
-                cache.insert(chat_id, chat.clone());
-                return Ok(chat.clone());
-            }
-        }
-
-        Err(AppError::NotFound(format!("Chat not found for ID: {}", source_id)))
-    }
-
-    /// OPTIMIZATION: Get cached User object, fetching only if not cached
-    /// Returns the cached User for internal use (avoids repeated API calls)
-    async fn get_cached_user(&self) -> Result<User, AppError> {
-        // Check cache first
-        {
-            let cache_guard = self.cached_me.read().await;
-            if let Some(ref user) = *cache_guard {
-                return Ok(user.clone());
-            }
-        }
-
-        // Not cached, fetch from API
-        let client_guard = self.client.read().await;
-        let client = client_guard.as_ref().ok_or(AppError::NotInitialized)?;
+        let client = self.client_snapshot()?;
         let me = client.get_me().await?;
 
-        // Store in cache
-        {
-            let mut cache_guard = self.cached_me.write().await;
-            *cache_guard = Some(me.clone());
-        }
-
+        *self.cached_me.write().await = Some(me.clone());
         info!("Cached user info for: {:?}", me.username());
         Ok(me)
     }
@@ -385,12 +272,10 @@ mod tests {
     /// Build the error the way the server sends it: a raw `rpc_error` whose
     /// message is a string, which grammers then splits into name + value.
     fn server_error(message: &str) -> InvocationError {
-        InvocationError::Rpc(
-            RpcError::from(tl::types::RpcError {
-                error_code: 400,
-                error_message: message.to_string(),
-            }),
-        )
+        InvocationError::Rpc(RpcError::from(tl::types::RpcError {
+            error_code: 400,
+            error_message: message.to_string(),
+        }))
     }
 
     #[test]
@@ -455,12 +340,10 @@ mod tests {
     #[test]
     fn a_transport_failure_is_not_a_stale_reference() {
         // Only an Rpc error can name a server condition.
-        let read = InvocationError::Read(
-            grammers_mtsender::ReadError::Io(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "reset",
-            )),
-        );
+        let read = InvocationError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        ));
         assert!(!is_stale_file_reference(&read));
     }
 
@@ -473,5 +356,4 @@ mod tests {
         assert_eq!(flood_wait_secs(&server_error("FLOOD_PREMIUM_WAIT_5")), Some(5));
         assert_eq!(flood_wait_secs(&server_error("FILE_ID_INVALID")), None);
     }
-
 }

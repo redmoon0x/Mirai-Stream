@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or setup help
+    url: https://github.com/redmoon0x/Mirai-Stream/discussions
+    about: Ask questions and share ideas in GitHub Discussions.
+  - name: Security vulnerability
+    url: https://github.com/redmoon0x/Mirai-Stream/security/advisories/new
+    about: Please report security issues privately.

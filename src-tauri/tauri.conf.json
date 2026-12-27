@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Mirai Stream",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "identifier": "com.miraistream.app",
   "build": {
     "beforeDevCommand": "npm run serve:dev",
@@ -12,7 +12,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "Mirai Stream - Your Cloud Cinema",
+        "title": "Mirai Stream - Private Media Library",
         "width": 1200,
         "height": 800,
         "resizable": true,

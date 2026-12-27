@@ -394,25 +394,55 @@ async fn list_active_downloads(
     Ok(client.list_active_downloads().await)
 }
 
+const REPO_URL: &str = "https://github.com/redmoon0x/Mirai-Stream";
+const DEMO_URL: &str = "https://redmoon0x.github.io/Mirai-Stream/demo/";
+
+fn repo_link_url(kind: &str) -> Result<String, AppError> {
+    match kind {
+        "star" | "repo" => Ok(REPO_URL.to_string()),
+        "releases" => Ok(format!("{REPO_URL}/releases/latest")),
+        "issues" => Ok(format!("{REPO_URL}/issues/new/choose")),
+        "demo" => Ok(DEMO_URL.to_string()),
+        _ => Err(AppError::InvalidInput("Unknown link".to_string())),
+    }
+}
+
+#[tauri::command]
+fn open_repo_link(app: tauri::AppHandle, kind: String) -> Result<(), AppError> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = repo_link_url(&kind)?;
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| AppError::Io(e.to_string()))
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
 /// Relay new media posted to any chat straight to the UI as a `new-media` event.
+///
+/// The connection actor keeps one update stream per Telegram connection and
+/// publishes to a stable broadcast channel, so long-lived listeners survive
+/// logout/login and connection swaps.
 async fn watch_for_new_media(client: TelegramClient, app: tauri::AppHandle) {
     use tauri::Emitter;
 
+    let mut events = client.subscribe_new_media();
+
     loop {
-        match client.next_new_media().await {
+        match events.recv().await {
             Ok((source_id, file)) => {
                 let _ = app.emit(
                     "new-media",
                     serde_json::json!({ "sourceId": source_id, "file": file }),
                 );
             }
-            Err(e) => {
-                // The update stream is gone (logout, or a dropped connection).
-                // ponytail: fixed 5s retry; grammers already reconnects underneath,
-                // so this only paces the loop after a hard failure.
-                warn!("Update stream error: {}", e);
-                tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                warn!("Dropped {} Telegram update events", skipped);
             }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
     }
 }
@@ -459,7 +489,6 @@ pub fn run() {
             let client_init = telegram_client.clone();
             let client_server = telegram_client.clone();
             let client_updates = telegram_client.clone();
-            let client_session = telegram_client.clone();
             let resume_for_server = resume.clone();
             let app_handle = app.handle().clone();
 
@@ -511,18 +540,8 @@ pub fn run() {
                     app_handle,
                 ));
 
-                // 3. Persist the session periodically. Grammers only syncs
-                // state in memory; without saving, update state and any
-                // data-centre migration are lost on exit.
-                let mut ticker =
-                    tokio::time::interval(tokio::time::Duration::from_secs(60));
-                ticker.tick().await; // the first tick fires immediately
-                loop {
-                    ticker.tick().await;
-                    if let Err(e) = client_session.save_session().await {
-                        warn!("Failed to save Telegram session: {}", e);
-                    }
-                }
+                // The SQLite session persists auth keys, peers and update state
+                // continuously, so there is no periodic save loop any more.
             });
 
             Ok(())
@@ -553,6 +572,8 @@ pub fn run() {
             list_media_from_source,
             search_chats,
             get_dialogs_with_media,
+            open_repo_link,
+            get_app_version,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mirai Stream");
@@ -566,9 +587,24 @@ mod tests {
     fn validate_stream_url_accepts_matching_port_and_numeric_id() {
         assert!(validate_stream_url("http://127.0.0.1:41234/stream/12345", 41234).is_ok());
         assert!(
-            validate_stream_url("http://127.0.0.1:41234/stream/12345?token=abc&source=me", 41234)
+            validate_stream_url("http://127.0.0.1:41234/stream/123?token=abc&source=me", 41234)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn repo_links_are_allowlisted() {
+        assert_eq!(repo_link_url("star").unwrap(), REPO_URL);
+        assert_eq!(
+            repo_link_url("releases").unwrap(),
+            format!("{REPO_URL}/releases/latest")
+        );
+        assert_eq!(
+            repo_link_url("issues").unwrap(),
+            format!("{REPO_URL}/issues/new/choose")
+        );
+        assert_eq!(repo_link_url("demo").unwrap(), DEMO_URL);
+        assert!(repo_link_url("https://evil.example").is_err());
     }
 
     #[test]

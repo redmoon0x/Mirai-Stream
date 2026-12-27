@@ -343,7 +343,7 @@ async function refreshDownloadsPanel() {
                 </div>
                 <button class="download-row__action" type="button"
                     data-cancel-message="${item.message_id}"
-                    data-cancel-source="${escapeHtml(item.source_id)}">Cancel</button>
+                    data-cancel-source="${escapeAttr(item.source_id)}">Cancel</button>
             </div>`;
     }).join('');
 
@@ -597,6 +597,22 @@ function debounce(func, wait) {
         clearTimeout(timeout);
         timeout = setTimeout(later, wait);
     };
+}
+
+/**
+ * Run an async worker over items with bounded concurrency, preserving order.
+ */
+async function runWithConcurrency(items, limit, worker) {
+    const results = new Array(items.length);
+    let nextIndex = 0;
+    const workerCount = Math.min(Math.max(1, limit), items.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (nextIndex < items.length) {
+            const index = nextIndex++;
+            results[index] = await worker(items[index], index);
+        }
+    }));
+    return results;
 }
 
 /**
@@ -977,36 +993,58 @@ async function fetchSourcePage(sourceId, offsetId, limit) {
 // LOAD ALL MEDIA (FULL PAGINATION)
 // ===========================================
 
-const PAGE_SIZE = 50;        // files per API call
-const MAX_PER_SOURCE = 1000; // safety cap — prevents infinite loop on huge channels
+const PAGE_SIZE = 100;        // files per API call (Telegram's search page limit)
+const MAX_PER_SOURCE = 5000; // safety cap — prevents infinite loop on huge channels
+const SOURCE_FETCH_CONCURRENCY = 3; // bounded source fan-out to avoid flood waits
 
 let backgroundLoadAbort = false; // set to true to cancel in-progress background fetch
+let loadGeneration = 0;          // invalidates a superseded background index run
+
+function mediaFileKey(file) {
+    return `${file.sourceId || 'me'}:${file.message_id}`;
+}
+
+let mediaFileKeys = new Set();
+function resetMediaFileIndex() {
+    mediaFileKeys = new Set(mediaFiles.map(mediaFileKey));
+}
 
 /**
- * Merge new files into global mediaFiles, deduplicate, re-render incrementally.
- * Called after each background page arrives.
+ * Append new files into the global library without O(n^2) scans. The expensive
+ * sort/dedup/render work is debounced to at most once every 1.5s during
+ * background pagination.
  */
-let _renderScheduled = false;
-function scheduleGridUpdate(newFiles) {
-    // Merge into global list
-    newFiles.forEach(f => {
-        // Only add if not already present by message_id + source
-        const exists = mediaFiles.some(
-            m => m.message_id === f.message_id && m.sourceId === f.sourceId
-        );
-        if (!exists) mediaFiles.push(f);
-    });
-
-    // Re-sort and deduplicate
+let _renderTimer = null;
+function applyGridUpdate() {
     mediaFiles.sort((a, b) => b.message_id - a.message_id);
     mediaFiles = deduplicateMediaFiles(mediaFiles);
+    resetMediaFileIndex();
+    renderMovieGrid();
+}
 
-    // Debounce re-render: at most once every 1.5s during background load
-    if (!_renderScheduled) {
-        _renderScheduled = true;
-        setTimeout(() => {
-            _renderScheduled = false;
-            renderMovieGrid();
+function flushGridUpdate() {
+    if (_renderTimer) {
+        clearTimeout(_renderTimer);
+        _renderTimer = null;
+    }
+    applyGridUpdate();
+}
+
+function scheduleGridUpdate(newFiles) {
+    let added = 0;
+    for (const file of newFiles) {
+        const key = mediaFileKey(file);
+        if (mediaFileKeys.has(key)) continue;
+        mediaFileKeys.add(key);
+        mediaFiles.push(file);
+        added++;
+    }
+    if (!added) return;
+
+    if (!_renderTimer) {
+        _renderTimer = setTimeout(() => {
+            _renderTimer = null;
+            applyGridUpdate();
         }, 1500);
     }
 }
@@ -1014,39 +1052,45 @@ function scheduleGridUpdate(newFiles) {
 /**
  * Load media from ALL sources with full pagination.
  *
- * Phase 1 (fast): Fetch first PAGE_SIZE files from every source simultaneously,
- *                 render immediately so the user sees something right away.
+ * Phase 1 (fast): Fetch first PAGE_SIZE files from every source (bounded
+ *                 concurrency), render immediately so the user sees something.
  * Phase 2 (background): Paginate remaining files per source, appending to the
  *                 grid as each page arrives. Shows indexing progress bar.
  */
 async function loadAllMedia() {
     if (isLoading) return;
     isLoading = true;
+    const generation = ++loadGeneration;
     backgroundLoadAbort = false;
     elements.loadingMore.style.display = 'flex';
     indexingBar.show('Loading sources...');
 
     try {
-        // ── Phase 1: first page from every source in parallel ──────────────
-        const firstPageResults = await Promise.allSettled(
-            sourcesConfig.sources.map(async (source) => {
-                const files = await fetchSourcePage(source.id, 0, PAGE_SIZE);
-                files.forEach(f => f.sourceId = source.id);
-                return { source, files };
-            })
+        // ── Phase 1: first page from every source, bounded concurrency ──────
+        const firstPageResults = await runWithConcurrency(
+            sourcesConfig.sources,
+            SOURCE_FETCH_CONCURRENCY,
+            async (source) => {
+                try {
+                    const files = await fetchSourcePage(source.id, 0, PAGE_SIZE);
+                    files.forEach(f => f.sourceId = source.id);
+                    return { source, files };
+                } catch (error) {
+                    console.warn(`Source failed on first page (${source.name}):`, error);
+                    return { source, files: null };
+                }
+            }
         );
+
+        if (generation !== loadGeneration) return;
 
         let allFiles = [];
         // Track per-source pagination state for Phase 2
         const sourceStates = [];
 
-        for (const result of firstPageResults) {
-            if (result.status !== 'fulfilled') {
-                console.warn('Source failed on first page:', result.reason);
-                continue;
-            }
-            const { source, files } = result.value;
-            allFiles = [...allFiles, ...files];
+        for (const { source, files } of firstPageResults) {
+            if (!files) continue;
+            allFiles = allFiles.concat(files);
 
             const exhausted = files.length < PAGE_SIZE;
             sourceStates.push({
@@ -1060,6 +1104,7 @@ async function loadAllMedia() {
         // Sort, deduplicate, render first batch immediately
         allFiles.sort((a, b) => b.message_id - a.message_id);
         mediaFiles = deduplicateMediaFiles(allFiles);
+        resetMediaFileIndex();
         renderMovieGrid();
         renderHeroBanner();
 
@@ -1076,12 +1121,12 @@ async function loadAllMedia() {
         let totalFetched = mediaFiles.length;
         indexingBar.update('Indexing all files...', totalFetched, null);
 
-        // Process all pending sources concurrently, page by page
-        await Promise.allSettled(pending.map(async (state) => {
+        // Process pending sources concurrently (bounded), page by page
+        await runWithConcurrency(pending, SOURCE_FETCH_CONCURRENCY, async (state) => {
             const { source } = state;
 
             while (!state.exhausted && state.fetched < MAX_PER_SOURCE) {
-                if (backgroundLoadAbort) return;
+                if (backgroundLoadAbort || generation !== loadGeneration) return;
 
                 let page;
                 try {
@@ -1092,6 +1137,7 @@ async function loadAllMedia() {
                     break;
                 }
 
+                if (backgroundLoadAbort || generation !== loadGeneration) return;
                 if (page.length === 0) { state.exhausted = true; break; }
 
                 state.lastId = page[page.length - 1].message_id;
@@ -1110,11 +1156,13 @@ async function loadAllMedia() {
                 // Small yield so Telegram API isn't hammered
                 await new Promise(r => setTimeout(r, 120));
             }
-        }));
+        });
+
+        if (generation !== loadGeneration) return;
 
         // Final render to catch anything missed by debounce
         if (!backgroundLoadAbort) {
-            renderMovieGrid();
+            flushGridUpdate();
             indexingBar.update('Done', mediaFiles.length, mediaFiles.length);
             setTimeout(() => indexingBar.hide(), 1500);
         } else {
@@ -1123,9 +1171,11 @@ async function loadAllMedia() {
 
     } catch (error) {
         console.error('loadAllMedia error:', error);
-        elements.loadingMore.style.display = 'none';
-        isLoading = false;
-        indexingBar.hide();
+        if (generation === loadGeneration) {
+            elements.loadingMore.style.display = 'none';
+            isLoading = false;
+            indexingBar.hide();
+        }
     }
 }
 
@@ -1177,7 +1227,7 @@ function renderSourceSearchResults(results) {
     }
 
     elements.sourceSearchResults.innerHTML = results.map(source => `
-        <div class="source-result-item" data-source-id="${source.id}" data-source-type="${source.source_type}" data-source-name="${escapeHtml(source.name)}">
+        <div class="source-result-item" data-source-id="${escapeAttr(source.id)}" data-source-type="${escapeAttr(source.source_type)}" data-source-name="${escapeAttr(source.name)}">
             <div class="source-result-info">
                 <span class="source-result-name">${escapeHtml(source.name)}</span>
                 <span class="source-result-type">${source.source_type}</span>
@@ -1228,7 +1278,7 @@ function removeSource(sourceId) {
  */
 function renderCurrentSourcesList() {
     elements.currentSourcesList.innerHTML = sourcesConfig.sources.map(source => `
-        <div class="current-source-item ${source.is_default ? 'is-default' : ''}" data-source-id="${source.id}">
+        <div class="current-source-item ${source.is_default ? 'is-default' : ''}" data-source-id="${escapeAttr(source.id)}">
             <div class="source-result-info">
                 <span class="source-result-name">${escapeHtml(source.name)}</span>
                 <span class="source-result-type">${source.source_type}</span>
@@ -1335,7 +1385,7 @@ function renderSourcesPage() {
 
     // Show all sources
     html += sources.map(source => `
-        <div class="source-card" role="button" tabindex="0" aria-label="Browse ${escapeAttr(source.name)}" data-source-id="${source.id}" data-source-name="${escapeAttr(source.name)}">
+        <div class="source-card" role="button" tabindex="0" aria-label="Browse ${escapeAttr(source.name)}" data-source-id="${escapeAttr(source.id)}" data-source-name="${escapeAttr(source.name)}">
             <div class="source-card__gradient"></div>
             <div class="source-card__content">
                 <div class="source-card__icon">
@@ -1345,7 +1395,7 @@ function renderSourcesPage() {
                 <span class="source-card__type">${source.source_type || 'Default'}</span>
             </div>
             ${!source.is_default ? `
-                <button class="source-card__remove" data-source-id="${source.id}" title="Remove source">
+                <button class="source-card__remove" data-source-id="${escapeAttr(source.id)}" title="Remove source">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14">
                         <line x1="18" y1="6" x2="6" y2="18"/>
                         <line x1="6" y1="6" x2="18" y2="18"/>
@@ -1451,7 +1501,7 @@ async function browseSourceMovies(sourceId, sourceName) {
             card.dataset.thumbUrl = thumbUrl;
             card.innerHTML = `
                 ${posterUrl ?
-                    `<img class="movie-poster-card__image" src="${posterUrl}" alt="${escapeHtml(title)}" loading="lazy"${posterFallbackAttrs(thumbUrl)}>` :
+                    `<img class="movie-poster-card__image" src="${escapeAttr(posterUrl)}" alt="${escapeAttr(title)}" loading="lazy"${posterFallbackAttrs(thumbUrl)}>` :
                     `<div class="movie-poster-card__placeholder">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                             <rect x="2" y="4" width="20" height="16" rx="2"/>
@@ -1552,9 +1602,9 @@ async function discoverSources() {
 
         gridEl.innerHTML = newSources.map(source => `
             <div class="source-card source-card--result" 
-                 data-source-id="${source.id}" 
-                 data-source-type="${source.source_type}" 
-                 data-source-name="${escapeHtml(source.name)}">
+                 data-source-id="${escapeAttr(source.id)}" 
+                 data-source-type="${escapeAttr(source.source_type)}" 
+                 data-source-name="${escapeAttr(source.name)}">
                 <div class="source-card__gradient"></div>
                 <div class="source-card__content">
                     <div class="source-card__icon">
@@ -1613,12 +1663,18 @@ async function renderHeroBanner() {
     if (mediaFiles.length === 0) return;
     if (!elements.heroTitle || !elements.heroBackdrop) return; // Guard against missing elements
 
-    // Pick first movie as featured (or random from first 5)
-    const featuredFile = mediaFiles[0];
+    // Prefer a video movie for the featured slot over series episodes or audio.
+    const { movies: heroMovies } = groupMediaBySeries(mediaFiles);
+    const featuredFile = heroMovies.find(file =>
+        (file.mime_type || '').startsWith('video') || file.height
+    ) || heroMovies[0] || mediaFiles[0];
     featuredMovieId = featuredFile.message_id;
     featuredMovieData = { file: featuredFile, omdb: null };
 
-    const { title } = extractMovieTitle(featuredFile.file_name);
+    const seriesInfo = detectSeriesInfo(featuredFile.file_name);
+    const title = seriesInfo.isSeries
+        ? seriesInfo.showName
+        : extractMovieTitle(featuredFile.file_name).title;
 
     // Update hero content
     if (elements.heroTitle) elements.heroTitle.textContent = title;
@@ -1626,7 +1682,9 @@ async function renderHeroBanner() {
     if (elements.heroGenres) elements.heroGenres.innerHTML = '';
 
     // Fetch movie data via IMDb Rust backend
-    const movieData = await searchMovieInfo(featuredFile.file_name);
+    const movieData = seriesInfo.isSeries
+        ? await searchSeriesInfo(seriesInfo.showName)
+        : await searchMovieInfo(featuredFile.file_name);
     if (featuredMovieId !== featuredFile.message_id) return;
     featuredMovieData = { file: featuredFile, omdb: movieData };
 
@@ -1643,14 +1701,14 @@ async function renderHeroBanner() {
         // Genres
         if (movieData.Genre && elements.heroGenres) {
             elements.heroGenres.innerHTML = movieData.Genre.split(',').map(g =>
-                `<span>${g.trim()}</span>`
+                `<span>${escapeHtml(g.trim())}</span>`
             ).join('');
         }
 
         // Set backdrop image
         const backdropUrl = movieData.Backdrop || getPosterUrl(movieData, featuredFile);
         if (backdropUrl && elements.heroBackdrop) {
-            elements.heroBackdrop.style.backgroundImage = `url(${backdropUrl})`;
+            elements.heroBackdrop.style.backgroundImage = `url("${backdropUrl}")`;
         }
         // Set hero trailer video
         setHeroTrailer(movieData.TrailerStreams || []);
@@ -1796,7 +1854,7 @@ async function selectHeroMovie(messageId, fileName) {
 
         if (movieData.Genre) {
             elements.heroGenres.innerHTML = movieData.Genre.split(',').map(g =>
-                `<span>${g.trim()}</span>`
+                `<span>${escapeHtml(g.trim())}</span>`
             ).join('');
         }
 
@@ -1949,7 +2007,8 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
     // Hero image (backdrop or poster)
     const heroUrl = movieData?.Backdrop || movieData?.Poster || getPosterUrl(movieData, file);
     if (heroUrl && detailHeroImg) {
-        detailHeroImg.style.backgroundImage = `url(${heroUrl})`;
+        const safeHeroUrl = String(heroUrl).replace(/["\\\r\n]/g, ch => encodeURIComponent(ch));
+        detailHeroImg.style.backgroundImage = `url("${safeHeroUrl}")`;
     }
 
     // Trailer video
@@ -1970,12 +2029,12 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
     // Meta row
     if (detailMeta) {
         const parts = [];
-        if (movieData?.Year) parts.push(`<span>${movieData.Year}</span>`);
+        if (movieData?.Year) parts.push(`<span>${escapeHtml(String(movieData.Year))}</span>`);
         if (movieData?.imdbRating && movieData.imdbRating !== 'N/A')
-            parts.push(`<span class="meta-rating">⭐ ${movieData.imdbRating}</span>`);
+            parts.push(`<span class="meta-rating">⭐ ${escapeHtml(String(movieData.imdbRating))}</span>`);
         if (movieData?.Genre)
             movieData.Genre.split(',').slice(0, 3).forEach(g =>
-                parts.push(`<span class="meta-badge">${g.trim()}</span>`)
+                parts.push(`<span class="meta-badge">${escapeHtml(g.trim())}</span>`)
             );
         detailMeta.innerHTML = parts.join('');
     }
@@ -1994,7 +2053,7 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
         detailCastRow.innerHTML = movieData.FullCast.slice(0, 12).map(actor => `
             <div class="cast-card">
                 ${actor.headshot_url
-                    ? `<img class="cast-card__img" src="${actor.headshot_url}" alt="${escapeHtml(actor.name)}" loading="lazy" data-fallback-hide="true">
+                    ? `<img class="cast-card__img" src="${escapeAttr(actor.headshot_url)}" alt="${escapeAttr(actor.name)}" loading="lazy" data-fallback-hide="true">
                        <div class="cast-card__placeholder" style="display:none;">${escapeHtml(actor.name.charAt(0))}</div>`
                     : `<div class="cast-card__placeholder">${escapeHtml(actor.name.charAt(0))}</div>`
                 }
@@ -2539,8 +2598,27 @@ async function openCurrentInExternalPlayer(reason = '', startSeconds = 0, messag
         });
         console.log('[Player] VLC launched successfully');
     } catch (e) {
-        console.error('[Player] Failed to open VLC:', e);
-        alert('VLC Media Player is not installed.\n\nPlease install VLC from: https://www.videolan.org/vlc/\n\nVLC is required for video playback with full codec support (HEVC, MKV, multi-audio, etc.)');
+        try {
+            await invoke('open_in_player', {
+                player: 'mpv',
+                url: currentStreamUrl,
+                startSeconds: startSeconds > 0 ? Math.floor(startSeconds) : null,
+                messageId,
+                sourceId: sourceId && sourceId !== 'me' ? sourceId : null,
+            });
+            return;
+        } catch (mpvError) {
+            console.error('[Player] Failed to open VLC or mpv:', e, mpvError);
+            alert('Mirai Stream could not launch VLC or mpv.\n\nInstall VLC (https://www.videolan.org/vlc/) or mpv, then try again. Video playback uses an external player; the rest of the app keeps working without one.');
+        }
+    }
+}
+
+async function openRepoLink(kind) {
+    try {
+        await invoke('open_repo_link', { kind });
+    } catch (error) {
+        console.warn('Could not open external link:', error);
     }
 }
 
@@ -2548,100 +2626,179 @@ async function openCurrentInExternalPlayer(reason = '', startSeconds = 0, messag
 // MOVIE API INTEGRATION (IMDb via Rust Backend)
 // ===========================================
 
-/**
- * Improved movie title extraction from filename
- */
-function extractMovieTitle(filename) {
-    let title = filename;
+const MEDIA_EXT_RE = /\.(?:mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|mts|vob|rmvb|rm|3gp|mpg|mpeg|m4a|mp3|flac|ogg|opus|wav|aac|m3u8)$/i;
+const EMOJI_RE = /[\u{1F000}-\u{1FFFF}]|[\u{2600}-\u{27BF}]|[\u{2B00}-\u{2BFF}]|[\u{FE00}-\u{FEFF}]|[\u{1F900}-\u{1F9FF}]|[\uD800-\uDBFF][\uDC00-\uDFFF]/gu;
 
-    // Remove file extension
-    title = title.replace(/\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|vob|rmvb|rm|3gp)$/i, '');
+const TITLE_STOPWORDS = new Set([
+    'the', 'a', 'an', 'of', 'and', 'in', 'on', 'for', 'to', 'with', 'at', 'by', 'from', 'or', 'vs',
+]);
 
-    // Strip ALL emojis first (before any other processing) - comprehensive Unicode emoji range
-    title = title.replace(/[\u{1F000}-\u{1FFFF}]|[\u{2600}-\u{27BF}]|[\u{2B00}-\u{2BFF}]|[\u{FE00}-\u{FEFF}]|[\u{1F900}-\u{1F9FF}]|[\uD800-\uDBFF][\uDC00-\uDFFF]/gu, '');
+// Quality / codec / source / audio tokens. Everything after the first of these
+// in a release filename is metadata noise (including trailing channel tags).
+const RELEASE_CUT_RE = /\b(?:2160p?|1080p?|720p?|480p?|360p?|4k|uhd|hdr10?\+?|hdr|sdr|bluray|brrip|bdrip|webrip|web[-.\s]?dl|webdl|hdtv|dvdrip|dvdscr|hdrip|hdcam|predvd|cam|x264|x265|h\.?264|h\.?265|hevc|avc|xvid|divx|10bit|8bit|remux|aac|ac3|eac3|dts(?:-hd|-ma|-x)?|truehd|atmos|flac|mp3|dd\+?5\.?1|ddp)/i;
 
-    // Take only first meaningful part before channel-style separators
-    const parts = title.split(/[+|@~]/);
-    title = parts[0].trim();
+const SITE_GROUP_TOKENS = 'YIFY|YTS(?:\\.MX|\\.AG)?|RARBG|SPARKS|GECKOS|FGT|EVO|NTb|NTG|CMRG|FLEET|BLOW|SiGMA|AGLET|Pahe|PSA|QxR|USURY|Yamraaj|XDMovi|SSR|GalaxyRG|MkvCage|MkvHub|MkvKing|Tigole|FraMeSToR|LAZYCUNTS|TOMMY|HANDJOB|TGx|CMS|HONE|FRDS|TTR|AMZN|Movies?Mod|Movies?Drive|VegaMovies|HDHub4u|FilmyZilla|TamilRockers|Tamilmv|MoviesDA|1TamilMV|Bolly4u|Khatrimaza|WorldFree4u|Filmywap|Mp4moviez|Coolmoviez|Rdxhd|Movierulz|Jalshamoviez|Downloadhub|Skymovieshd|Cinemavilla|Isaimini|Tamilyogi|Gomovies|KatMovieHD|Moviesflix|MoviesKi|MkvMoviesPoint|MkvCinemas|PagalMovies|ExtraMovies|IBOMMA|TelegramChannel|HTMoviez|9xMovies|Movies4u|MoviesVerse|MoviesPoint|MoviesZilla|FilmZone|FilmClub|PrimeFlix|MovieHub|FreeMovies|MoviesFlix|World4uFree';
+const SITE_GROUP_RE = new RegExp(`\\b(?:${SITE_GROUP_TOKENS})\\b`, 'gi');
+const DOMAIN_TOKEN_RE = /\b[a-z0-9-]+\.(?:com|net|org|in|me|to|xyz|club|live|pro)\b/gi;
 
-    // Remove URLs (before separator cleanup)
-    title = title.replace(/(?:https?:\/\/)?(?:www\.)\S+/gi, '');
-    title = title.replace(/\bwww\.[^\s.]+\.[^\s]+/gi, '');
+const LANGUAGE_WORDS = 'hindi|tamil|telugu|kannada|malayalam|bengali|punjabi|marathi|gujarati|urdu|english|korean|japanese|chinese|arabic|spanish|french|german|italian|portuguese|russian|turkish|thai|vietnamese';
+const LANGUAGE_PHRASE_RE = new RegExp(`\\b(?:(?:${LANGUAGE_WORDS})\\s+(?:dubbed|dub|subbed|subs?|subtitles?)|(?:dual|multi)\\s*audio|dual\\s*audio|multi\\s*audio)\\b`, 'gi');
+const DUBBED_SUB_RE = /\b(?:dubbed|dub|subbed|esubs?|subtitles?|subs?|dual|multi|audio)\b/gi;
+const RELEASE_FLAGS_RE = /\b(?:extended|unrated|directors?\s*\.?\s*cut|theatrical|remastered|imax|open\s*matte|hybrid|proper|repack|internal|readnfo|retail|remux|complete)\b/gi;
+const UPPER_RELEASE_FLAGS_RE = /\b(?:REAL|PROPER|REPACK|INTERNAL|READNFO|RETAIL|REMUX)\b/g;
+const TRAILING_LANGUAGE_RE = new RegExp(`(?:^|\\s)(?:${LANGUAGE_WORDS})\\s*$`, 'i');
+const TRAILING_PROMO_RE = /(?:\s*[-–]?\s*\b(?:official\s+)?(?:trailer|teaser|promo)\b)+\s*$/i;
+const SERIES_MARKER_RE = /\bS\d{1,2}[\s._-]*E\d{1,3}\b|\b\d{1,2}\s*x\s*\d{1,3}\b|\bSeason\s*\d{1,2}\b|\bEpisode\s*\d{1,3}\b/i;
 
-    // Extract year BEFORE cleanup that might remove it
-    // Only treat it as a year if followed by noise tokens (not if it's mid-title like "2001: A Space Odyssey")
-    const yearMatch = title.match(/(?<=[._\s\[(])((?:19|20)\d{2})(?=[._\s\])-]|$)/);
-    const year = yearMatch ? yearMatch[1] : null;
+const titleParseCache = new Map();
+const seriesParseCache = new Map();
 
-    // Remove year from title only when surrounded by separators/noise (not mid-word)
-    if (year) {
-        title = title.replace(new RegExp(`(?<=[._\\s\\[(])${year}(?=[._\\s\\])-]|$)`, ''), ' ');
-    }
+function memoizeParse(cache, key, compute) {
+    if (cache.has(key)) return cache.get(key);
+    const value = compute();
+    if (cache.size > 20000) cache.clear();
+    cache.set(key, value);
+    return value;
+}
 
-    // Release group suffixes at the end. The group tag is usually the LAST
-    // token ("H.264-NTb"), so it must be allowed to end the string — the old
-    // pattern required a separator after the group and never matched those.
-    title = title.replace(/[-.\s]+(YIFY|YTS(?:\.MX|\.AG)?|RARBG|SPARKS|GECKOS|FGT|EVO|NTb|NTG|CMRG|FLEET|BLOW|SiGMA|AGLET|Pahe|PSA|QxR|USURY|Yamraaj|XDMovi|MoviesMod|DesireMovies|9xMovies|HDHub4u|FilmyZilla|Vegamovies|TamilRockers|Tamilmv|MoviesDA|1TamilMV|Bolly4u|Khatrimaza|WorldFree4u|Filmywap|Mp4moviez|Coolmoviez|Rdxhd|Movierulz|Jalshamoviez|Downloadhub|Skymovieshd|Cinemavilla|Moviesda|Isaimini|Tamilyogi|Gomovies|SSR|GalaxyRG|MkvCage|MkvHub|MkvKing|Tigole|FraMeSToR|LAZYCUNTS|TOMMY|HANDJOB|TGx|CMS|HONE|FRDS|TTR|AMZN|WEB-DL)(?=[-.\s]|$).*$/gi, '');
+function regexMatches(re, text) {
+    re.lastIndex = 0;
+    const matched = re.test(text);
+    re.lastIndex = 0;
+    return matched;
+}
 
-    // Unknown release groups (nothing enumerates every group tag). Strip a
-    // trailing -TOKEN only when what precedes it still looks like a release,
-    // so real titles ending in a short word ("...No.Way") are left alone.
-    const groupTail = title.match(/[-.\s][A-Za-z0-9]{2,16}$/);
-    if (groupTail && groupTail.index > 0) {
-        const head = title.slice(0, groupTail.index);
-        // The year has already been removed by this point, so the only release
-        // markers left are quality/source tokens — "1080p" must count, not just
-        // a bare "1080", or every "...1080p.WEB.H264-GROUP" survives intact.
-        if (/(19|20)\d{2}|\b\d{3,4}\s*[pi]\b|\b(1080|720|2160|480|4K)\b|BluRay|WEB-?DL|WEBRip|HDTV|BRRip|BDRip/i.test(head)) {
-            title = head;
+function isNoiseGroup(text) {
+    const trimmed = (text || '').trim();
+    if (!trimmed) return true;
+    if (/^(?:19|20)\d{2}$/.test(trimmed)) return true;
+    if (regexMatches(SERIES_MARKER_RE, trimmed)) return true;
+    if (regexMatches(RELEASE_CUT_RE, trimmed)) return true;
+    if (regexMatches(SITE_GROUP_RE, trimmed)) return true;
+    if (regexMatches(LANGUAGE_PHRASE_RE, trimmed)) return true;
+    const withoutNoise = trimmed
+        .replace(/(?:19|20)\d{2}/g, ' ')
+        .replace(RELEASE_CUT_RE, ' ')
+        .replace(/\b(?:hd|sd|fhd|2k|8k|hq|atmos|truehd|ddp?|dd\+?5\.?1)\b/gi, ' ')
+        .replace(DUBBED_SUB_RE, ' ')
+        .replace(RELEASE_FLAGS_RE, ' ')
+        .replace(SITE_GROUP_RE, ' ')
+        .replace(/\b(?:official|full|movie|movies|watch|online|download|free|join|telegram|channel|sub|dub)\b/gi, ' ')
+        .replace(/[\s._\-–+,|]+/g, '');
+    return withoutNoise.length === 0;
+}
+
+function looksLikeSiteSegment(segment) {
+    const text = (segment || '').trim();
+    if (!text) return true;
+    if (text.split(/\s+/).length > 5) return false;
+    return /telegram|t\.me|channel\b|movies?(?:drive|mod|flix|hub|verse|villa|point|adda|zone|king|4u)|moviez|filmy|hdhub|katmovie|mkv|4u\b|zilla|free\s*(?:movie|download)|official|trailer|teaser|promo|download/i.test(text);
+}
+
+function stripSiteSegments(title) {
+    const parts = title.split(/\s+[-–]\s+/);
+    if (parts.length < 2) return title;
+    const kept = parts.filter(part => !looksLikeSiteSegment(part));
+    return kept.length ? kept.join(' - ') : title;
+}
+
+function findReleaseYear(text) {
+    const matches = [...text.matchAll(/(?<![A-Za-z0-9])((?:19|20)\d{2})(?![A-Za-z0-9])/g)];
+    for (const match of matches) {
+        const before = text.slice(0, match.index);
+        const after = text.slice(match.index + match[1].length);
+        const inBracket = /[([{]\s*$/.test(before) && /^\s*[\])}]/.test(after);
+        if (!inBracket && !/[A-Za-z0-9]/.test(before)) continue;
+        const tail = after.replace(/^[\s._\-)\]}:]+/, '');
+        const followedByNoiseOrEnd =
+            tail === '' ||
+            /^(?:2160p?|1080p?|720p?|480p?|360p?|4k|uhd|hdr|sdr|bluray|brrip|bdrip|webrip|web[-.\s]?dl|webdl|hdtv|dvdrip|dvdscr|hdrip|hdcam|predvd|cam|x264|x265|h\.?264|h\.?265|hevc|avc|10bit|aac|ac3|dts|flac|mp3|hindi|tamil|telugu|english|dual|multi|dubbed|sub|extended|unrated|remux|proper|repack)\b/i.test(tail);
+        if (inBracket || followedByNoiseOrEnd) {
+            return { year: match[1], index: match.index };
         }
     }
+    return null;
+}
 
-    const patterns = [
-        /\(\s*\)/g,                                                           // Empty parentheses
-        /\([^)]*$/g,                                                          // Unclosed parentheses at end
-        /\[.*?\]/g,                                                            // [anything]
-        /\{.*?\}/g,                                                            // {anything}
-        /\b(S\d{1,2}E\d{1,2}(?:-?E?\d{1,2})?|Season\s?\d+|Episode\s?\d+)\b/gi,  // Series patterns
-        /\b(?:2160|1080|720|480)\s*[pi]\b/gi,                                  // 1080p / 720i
-        /(?<=[._\s\-\[(])(?:2160|1080|720|480)(?=[._\s\]\)-]|$)/gi,            // bare 1080
-        /\b(4K|UHD|HDR10\+?|HDR|SDR|DV|Dolby\.?Vision)\b/gi,                   // Quality
-        /\b(BluRay|BRRip|BDRip|WEBRip|WEB-DL|WEBDL|WEB|HDTV|DVDRip|DVDScr|HDRip|HQ|AMZN|NF|DSNP|HMAX|ATVP|PCOK|HULU|STV)\b/gi,  // Source
-        /\b(x\.?264|x\.?265|H\.?264|H\.?265|HEVC|AVC|XviD|DivX|AV1|VP9|10bit|8bit|Hi10P)\b/gi,  // Codec
-        /\b(AAC|AC3|DTS(?:-HD|-MA|-X)?|FLAC|MP3|EAC3|TrueHD|Atmos|DD\+?5\.?1|DDP?\d\.?\d?|MA\.\d\.\d)\b/gi,  // Audio
-        /(?<=[._\s\-\[(])[257]\.[01](?=[._\s\]\)-]|$)/g,                       // bare 5.1 / 7.1 / 2.0
-        // Language tags ONLY when appearing as standalone noise tokens (after a separator), not as part of a title
-        /(?<=[._\s\[-])(Dual|Multi|ESub|ESubs|Subs?|Subtitles?|English|Hindi|Tamil|Telugu|Kannada|Malayalam|Bengali|Punjabi|Marathi|Korean|Japanese|Chinese|Arabic|Spanish|French|German|Italian|Portuguese|Russian|Turkish|Thai|Vietnamese)(?=[._\s\]-]|$)/gi,
-        /\b(Extended|Unrated|Directors?\.?Cut|Theatrical|Remastered|IMAX|Open\.?Matte|Hybrid)\b/gi,
-        /\b(PROPER|REPACK|REAL|INTERNAL|READNFO|RETAIL|EXTENDED|COMPLETE|REMUX)\b/gi,
-        /\b(p\d{3,4})\b/gi,                                                   // p1080, p720 etc
-        /-\s*$/, // Trailing dash
-    ];
+function toTitleCase(text) {
+    const minor = new Set(['an', 'and', 'as', 'at', 'but', 'by', 'for', 'from', 'in', 'into', 'nor', 'of', 'on', 'or', 'over', 'per', 'the', 'to', 'up', 'via', 'with']);
+    return text.split(' ').map((word, index) => {
+        if (!word) return word;
+        const lower = word.toLowerCase();
+        if (index > 0 && minor.has(lower)) return lower;
+        return lower.charAt(0).toUpperCase() + lower.slice(1);
+    }).join(' ');
+}
 
-    for (const pattern of patterns) {
-        title = title.replace(pattern, ' ');
-    }
+/**
+ * Extract a clean movie title and optional release year from a Telegram file name.
+ *
+ * The key insight is that everything after the first technical release token
+ * (1080p, WEB-DL, x264, …) is metadata noise, including channel-added suffixes.
+ * Cleaning that consistently is what lets the same film uploaded to several
+ * channels collapse to one entry and keeps title lookups accurate.
+ */
+function extractMovieTitle(filename) {
+    const cacheKey = String(filename || '');
+    return memoizeParse(titleParseCache, cacheKey, () => {
+        let title = cacheKey;
 
-    // Clean up separators and whitespace
-    title = title.replace(/[-_.]+/g, ' ');
-    title = title.replace(/\s+/g, ' ');
-    title = title.trim();
+        title = title.replace(MEDIA_EXT_RE, '');
+        title = title.replace(EMOJI_RE, ' ');
 
-    // Remove trailing isolated digits (resolution fragments like "108" or "72")
-    title = title.replace(/\s+\d{2,4}$/, '').trim();
+        // URLs and Telegram handles are always noise.
+        title = title.replace(/(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/\S+/gi, ' ');
+        title = title.replace(/(?:https?:\/\/|www\.)\S+/gi, ' ');
+        title = title.replace(DOMAIN_TOKEN_RE, ' ');
 
-    // Remove remaining lone special chars at end
-    title = title.replace(/[\s\-_.,;:!?()[\]{}]+$/, '').trim();
+        // Channel-style separators split title from appended channel tags.
+        title = title.split(/[|+~]/)[0].trim();
+        title = title.replace(/(^|\s)@[A-Za-z0-9_]{3,}\b/g, ' ');
 
-    // Capitalize properly (title case) — helps API matching
-    title = title.replace(/\b\w/g, c => c.toUpperCase());
+        // Year is extracted before bracketed noise groups disappear.
+        const yearInfo = findReleaseYear(title);
+        const year = yearInfo ? yearInfo.year : null;
 
-    // Limit length — 60 chars to accommodate long valid titles
-    if (title.length > 60) {
-        title = title.substring(0, 60).trim();
-    }
+        // Square/curly brackets are almost always channel or release tags.
+        title = title.replace(/[\[{][^\]}]*[\]}]/g, ' ');
+        // Parentheses are kept only when they carry part of the title ("(500) Days").
+        title = title.replace(/\(([^()]*)\)/g, (match, inner) => isNoiseGroup(inner) ? ' ' : ` ${inner} `);
 
-    return { title, year };
+        // Cut off release metadata and any channel suffix that follows it.
+        const cutIndex = title.search(RELEASE_CUT_RE);
+        if (cutIndex >= 0) title = title.slice(0, cutIndex);
+
+        if (year) {
+            title = title.replace(new RegExp(`(?<![A-Za-z0-9])${year}(?![A-Za-z0-9])`), ' ');
+        }
+
+        title = stripSiteSegments(title);
+        title = title.replace(SITE_GROUP_RE, ' ');
+        title = title.replace(LANGUAGE_PHRASE_RE, ' ');
+        title = title.replace(DUBBED_SUB_RE, ' ');
+        title = title.replace(RELEASE_FLAGS_RE, ' ');
+        title = title.replace(UPPER_RELEASE_FLAGS_RE, ' ');
+        title = title.replace(TRAILING_PROMO_RE, ' ');
+
+        // A standalone language token at the very end is a release tag, not a title.
+        let previous;
+        do {
+            previous = title;
+            title = title.replace(TRAILING_LANGUAGE_RE, '').trim();
+        } while (title !== previous);
+
+        title = title.replace(/[-_.]+/g, ' ');
+        title = title.replace(/\s+/g, ' ').trim();
+        title = title.replace(/^[\s\-–:;,.]+|[\s\-–:;,.!?()\[\]{}]+$/g, '').trim();
+
+        if (!title) {
+            title = cacheKey.replace(MEDIA_EXT_RE, '').replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim();
+        }
+        title = toTitleCase(title);
+        if (title.length > 80) title = title.substring(0, 80).trim();
+
+        return { title, year };
+    });
 }
 
 // ===========================================
@@ -2652,158 +2809,223 @@ function extractMovieTitle(filename) {
  * Detect if a filename is a TV series episode
  * Returns: { isSeries, showName, season, episode, title }
  */
-function detectSeriesInfo(filename) {
-    // Common TV series patterns
-    const patterns = [
-        // S01E01, S1E1, S01E01-E03 (multi-episode)
-        {
-            regex: /^(.+?)[\s._-]+S(\d{1,2})E(\d{1,2})(?:-?E?(\d{1,2}))?/i,
-            handler: (match) => ({
-                showName: cleanShowName(match[1]),
-                season: parseInt(match[2]),
-                episode: parseInt(match[3]),
-                endEpisode: match[4] ? parseInt(match[4]) : null
-            })
-        },
-        // 1x01, 1x1
-        {
-            regex: /^(.+?)[\s._-]+(\d{1,2})x(\d{1,2})/i,
-            handler: (match) => ({
-                showName: cleanShowName(match[1]),
-                season: parseInt(match[2]),
-                episode: parseInt(match[3])
-            })
-        },
-        // Season 1 Episode 01
-        {
-            regex: /^(.+?)[\s._-]+Season[\s._-]?(\d{1,2})[\s._-]+Episode[\s._-]?(\d{1,2})/i,
-            handler: (match) => ({
-                showName: cleanShowName(match[1]),
-                season: parseInt(match[2]),
-                episode: parseInt(match[3])
-            })
-        },
-        // [1x01] format
-        {
-            regex: /^(.+?)[\s._-]*\[(\d{1,2})x(\d{1,2})\]/i,
-            handler: (match) => ({
-                showName: cleanShowName(match[1]),
-                season: parseInt(match[2]),
-                episode: parseInt(match[3])
-            })
-        },
-        // Episode 01 (when part of a series folder/context)
-        {
-            regex: /^(.+?)[\s._-]+(?:Ep?\.?|Episode)[\s._-]?(\d{1,3})/i,
-            handler: (match) => ({
-                showName: cleanShowName(match[1]),
-                season: 1, // Assume season 1 if not specified
-                episode: parseInt(match[2])
-            })
-        }
-    ];
+function normalizeSeriesFilename(filename) {
+    let name = String(filename || '').replace(MEDIA_EXT_RE, '').replace(EMOJI_RE, ' ');
+    name = name.replace(/(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/\S+/gi, ' ');
+    name = name.replace(/(^|\s)@[A-Za-z0-9_]{3,}\b/g, ' ');
+    // Keep bracketed segments only when they carry an episode marker; drop
+    // channel tags like [MoviesDrive] or (1080p) before parsing.
+    name = name.replace(/[\[{]([^\]}]*)[\]}]/g, (match, inner) => SERIES_MARKER_RE.test(inner) ? ` ${inner} ` : ' ');
+    name = name.replace(/\(([^()]*)\)/g, (match, inner) => SERIES_MARKER_RE.test(inner) ? ` ${inner} ` : ' ');
+    name = name.split(/[|+~]/)[0].trim();
+    return name.replace(/\s+/g, ' ').trim();
+}
 
-    for (const { regex, handler } of patterns) {
-        const match = filename.match(regex);
-        if (match) {
+/**
+ * Detect if a filename is a TV series episode.
+ * Returns: { isSeries, showName, season, episode, endEpisode, originalName }
+ */
+function detectSeriesInfo(filename) {
+    const cacheKey = String(filename || '');
+    return memoizeParse(seriesParseCache, cacheKey, () => {
+        const name = normalizeSeriesFilename(cacheKey);
+        const patterns = [
+            // S01E01, S01.E01, S01 E01, S01E01-E03
+            {
+                regex: /^(.*?)[\s._-]*\bS(\d{1,2})[\s._-]*E(\d{1,3})(?:[\s._-]*(?:-|–|to)[\s._-]*E?(\d{1,3}))?\b/i,
+                handler: (match) => ({
+                    showName: cleanShowName(match[1]),
+                    season: parseInt(match[2], 10),
+                    episode: parseInt(match[3], 10),
+                    endEpisode: match[4] ? parseInt(match[4], 10) : null,
+                })
+            },
+            // 1x01, 01x01
+            {
+                regex: /^(.*?)[\s._-]*\b(\d{1,2})\s*[xX]\s*(\d{1,3})\b/,
+                handler: (match) => ({
+                    showName: cleanShowName(match[1]),
+                    season: parseInt(match[2], 10),
+                    episode: parseInt(match[3], 10),
+                })
+            },
+            // Season 1 Episode 01 / Season 1 - Ep 1
+            {
+                regex: /^(.*?)[\s._-]*\bSeason[\s._-]*(\d{1,2})[\s._-]*(?:Episode|Ep\.?|E)[\s._-]*(\d{1,3})\b/i,
+                handler: (match) => ({
+                    showName: cleanShowName(match[1]),
+                    season: parseInt(match[2], 10),
+                    episode: parseInt(match[3], 10),
+                })
+            },
+            // Episode 01 / Ep01 / E01 (assume season 1)
+            {
+                regex: /^(.*?)[\s._-]+(?:Episode|Ep\.?|E)[\s._-]*(\d{1,3})\b/i,
+                handler: (match) => ({
+                    showName: cleanShowName(match[1]),
+                    season: 1,
+                    episode: parseInt(match[2], 10),
+                })
+            }
+        ];
+
+        for (const { regex, handler } of patterns) {
+            const match = name.match(regex);
+            if (!match) continue;
+            const prefix = (match[1] || '').trim();
+            // A real show name is required; bare "S01E01" is not a show.
+            if (!prefix || !/[A-Za-z\u00C0-\uFFFF]/.test(prefix)) continue;
             const info = handler(match);
+            if (!info.showName || info.showName.length < 2) continue;
+            if (!Number.isFinite(info.season) || !Number.isFinite(info.episode)) continue;
             return {
                 isSeries: true,
                 ...info,
-                originalName: filename
+                endEpisode: info.endEpisode ?? null,
+                originalName: cacheKey,
             };
         }
-    }
 
-    // Not a series
+        return {
+            isSeries: false,
+            showName: null,
+            season: null,
+            episode: null,
+        };
+    });
+}
+
+/**
+ * Loose anime-style episode pattern ("Show Name - 01"). Only promoted to a
+ * series when the same show has at least two distinct episodes.
+ */
+function detectLooseEpisode(filename) {
+    const cacheKey = String(filename || '');
+    const name = normalizeSeriesFilename(cacheKey);
+    const match = name.match(/^(.+?)\s+[-–]\s+(\d{2,3})(?=[\s._\-([{]|$)/);
+    if (!match) return null;
+    const showName = cleanShowName(match[1]);
+    if (!showName || !/[A-Za-z\u00C0-\uFFFF]/.test(showName)) return null;
+    const episode = parseInt(match[2], 10);
+    if (!Number.isFinite(episode)) return null;
     return {
-        isSeries: false,
-        showName: null,
-        season: null,
-        episode: null
+        isSeries: true,
+        showName,
+        season: 1,
+        episode,
+        endEpisode: null,
+        originalName: cacheKey,
     };
 }
 
 /**
- * Clean show name by removing special characters and extra spaces
+ * Clean show name using the same release-noise pipeline as movie titles so
+ * channel suffixes, years and quality tags do not split one show into many.
  */
 function cleanShowName(name) {
-    return name
-        .replace(/[._-]/g, ' ')  // Replace separators with spaces
-        .replace(/\s+/g, ' ')    // Collapse multiple spaces
-        .trim();
+    if (!name) return '';
+    const raw = String(name).replace(MEDIA_EXT_RE, '').trim();
+    if (!raw) return '';
+    const parsed = extractMovieTitle(`${raw}.mkv`);
+    if (parsed.title) return parsed.title;
+    return raw.replace(/[._-]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function addSeriesFile(seriesMap, file, seriesInfo) {
+    const nameKey = normalizeTitleKey(seriesInfo.showName);
+    if (!nameKey) return;
+
+    if (!seriesMap.has(nameKey)) {
+        seriesMap.set(nameKey, {
+            name: seriesInfo.showName,
+            nameKey,
+            seasons: new Map(),
+            totalEpisodes: 0,
+            totalSeasons: 0,
+            files: [],
+            sources: new Set(),
+            qualities: new Set(),
+        });
+    }
+
+    const show = seriesMap.get(nameKey);
+    if (!show.seasons.has(seriesInfo.season)) {
+        show.seasons.set(seriesInfo.season, []);
+    }
+    const episodes = show.seasons.get(seriesInfo.season);
+    const newEpisode = {
+        ...file,
+        episode: seriesInfo.episode,
+        season: seriesInfo.season,
+        endEpisode: seriesInfo.endEpisode ?? null,
+        seriesInfo,
+    };
+
+    // Multiple sources can carry the same episode; keep the better copy.
+    const existingIndex = episodes.findIndex(
+        ep => ep.episode === newEpisode.episode && (ep.endEpisode ?? null) === (newEpisode.endEpisode ?? null)
+    );
+    if (existingIndex === -1) {
+        episodes.push(newEpisode);
+    } else if (compareFileQuality(file, episodes[existingIndex])) {
+        episodes[existingIndex] = newEpisode;
+    }
 }
 
 /**
- * Group media files into movies and series
- * @param {Array} mediaFiles - Array of media file objects
+ * Group media files into movies and series.
+ * @param {Array} mediaFiles
  * @returns {{ movies: Array, series: Map<string, SeriesInfo> }}
  */
 function groupMediaBySeries(mediaFiles) {
     const movies = [];
-    const seriesMap = new Map(); // showName -> SeriesInfo
+    const seriesMap = new Map();
+    const looseCandidates = [];
 
     for (const file of mediaFiles) {
         const seriesInfo = detectSeriesInfo(file.file_name);
-
         if (seriesInfo.isSeries) {
-            const showName = normalizeTitleKey(seriesInfo.showName);
+            addSeriesFile(seriesMap, file, seriesInfo);
+            continue;
+        }
 
-            // Initialize series entry if not exists
-            if (!seriesMap.has(showName)) {
-                seriesMap.set(showName, {
-                    name: seriesInfo.showName, // Original case
-                    nameKey: showName,          // Lowercase for lookup
-                    seasons: new Map(),         // season number -> episodes[]
-                    totalEpisodes: 0,
-                    files: [],
-                    sources: new Set(),
-                    qualities: new Set()
-                });
-            }
+        const loose = detectLooseEpisode(file.file_name);
+        if (loose) looseCandidates.push({ file, info: loose });
+        else movies.push(file);
+    }
 
-            const show = seriesMap.get(showName);
-
-            // Add file to show's file list
-            show.files.push(file);
-            show.totalEpisodes++;
-
-            // Track source and quality
-            if (file.sourceId) show.sources.add(file.sourceId);
-            detectQuality(file.file_name, file.height).forEach(q => show.qualities.add(q));
-
-            // Initialize season if not exists
-            if (!show.seasons.has(seriesInfo.season)) {
-                show.seasons.set(seriesInfo.season, []);
-            }
-
-            // Add episode to season
-            show.seasons.get(seriesInfo.season).push({
-                ...file,
-                episode: seriesInfo.episode,
-                season: seriesInfo.season,
-                seriesInfo: seriesInfo
-            });
+    // Promote loose "Show - 01" files only when at least two episodes exist.
+    const looseByShow = new Map();
+    for (const candidate of looseCandidates) {
+        const key = normalizeTitleKey(candidate.info.showName);
+        if (!looseByShow.has(key)) looseByShow.set(key, []);
+        looseByShow.get(key).push(candidate);
+    }
+    for (const list of looseByShow.values()) {
+        const distinctEpisodes = new Set(list.map(item => item.info.episode));
+        if (distinctEpisodes.size >= 2) {
+            for (const item of list) addSeriesFile(seriesMap, item.file, item.info);
         } else {
-            // It's a movie
-            movies.push(file);
+            for (const item of list) movies.push(item.file);
         }
     }
 
-    // Post-processing: Sort episodes and detect season info
-    for (const [showName, show] of seriesMap) {
-        // Sort seasons
+    for (const show of seriesMap.values()) {
         show.seasonsArray = Array.from(show.seasons.keys()).sort((a, b) => a - b);
-
-        // Sort episodes within each season
-        for (const [seasonNum, episodes] of show.seasons) {
+        let total = 0;
+        for (const [, episodes] of show.seasons) {
             episodes.sort((a, b) => a.episode - b.episode);
+            total += episodes.length;
         }
-
-        // Calculate total seasons
         show.totalSeasons = show.seasons.size;
-
-        // Find latest episode (for "Continue Watching")
+        show.totalEpisodes = total;
+        show.files = [...show.seasons.values()].flat();
+        show.sources = new Set();
+        show.qualities = new Set();
+        for (const episode of show.files) {
+            if (episode.sourceId) show.sources.add(episode.sourceId);
+            detectQuality(episode.file_name, episode.height).forEach(q => show.qualities.add(q));
+        }
         show.latestEpisode = findLatestEpisode(show);
     }
 
@@ -2878,51 +3100,136 @@ function findLatestEpisode(show) {
  * of the identity, which let the same film through as separate entries.
  */
 function normalizeTitleKey(value) {
-    return (value || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+    return (value || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function titleMatchTokens(value) {
+    return (value || '')
+        .toLowerCase()
+        .split(/[^a-z0-9\u00c0-\uffff]+/i)
+        .filter(token => token && !TITLE_STOPWORDS.has(token));
+}
+
+function durationsCompatible(fileA, fileB) {
+    const a = fileA?.duration;
+    const b = fileB?.duration;
+    if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) return null;
+    const tolerance = Math.max(90, Math.max(a, b) * 0.02);
+    return Math.abs(a - b) <= tolerance;
+}
+
+/**
+ * Decide whether two parsed titles describe the same content. Exact canonical
+ * keys are handled by the caller; this catches re-uploads whose filename gained
+ * an unknown channel word but whose runtime matches.
+ */
+function titlesLikelySame(entry, candidate) {
+    const a = entry.tokens;
+    const b = candidate.tokens;
+    if (!a.length || !b.length) return false;
+    if (entry.year && candidate.year && entry.year !== candidate.year) return false;
+
+    const setA = new Set(a);
+    const setB = new Set(b);
+    let common = 0;
+    for (const token of setA) {
+        if (setB.has(token)) common++;
+    }
+    const unionSize = setA.size + setB.size - common;
+    const jaccard = unionSize ? common / unionSize : 0;
+    const containment = common / Math.min(setA.size, setB.size);
+
+    if (jaccard === 1) return true;
+
+    const durationCompatible = durationsCompatible(entry.file, candidate.file);
+    if (durationCompatible === false) return false;
+    if (durationCompatible === true) {
+        if (jaccard >= 0.75) return true;
+        if (containment >= 0.9 && Math.abs(setA.size - setB.size) <= 2) return true;
+        return false;
+    }
+    // Without runtimes to anchor the match, only merge near-identical titles.
+    return jaccard >= 0.9 && Math.abs(setA.size - setB.size) <= 1;
 }
 
 function deduplicateMediaFiles(files) {
-    // key -> bucket of kept entries [{ index, year, file }]
+    // key -> bucket of kept entries [{ index, year, file, tokens }]
     const buckets = new Map();
+    const movies = [];
     const kept = [];
 
     for (const file of files) {
         const seriesInfo = detectSeriesInfo(file.file_name);
-        let key;
-        let year = null;
 
         if (seriesInfo.isSeries) {
-            key = `series:${normalizeTitleKey(seriesInfo.showName)}:s${seriesInfo.season}e${seriesInfo.episode}`;
-        } else {
-            const parsed = extractMovieTitle(file.file_name);
-            year = parsed.year;
-            key = `movie:${normalizeTitleKey(parsed.title)}`;
+            const key = `series:${normalizeTitleKey(seriesInfo.showName)}:s${seriesInfo.season}e${seriesInfo.episode}${seriesInfo.endEpisode ? `-${seriesInfo.endEpisode}` : ''}`;
+            let bucket = buckets.get(key);
+            if (!bucket) {
+                bucket = [];
+                buckets.set(key, bucket);
+            }
+            const match = bucket[0];
+            if (!match) {
+                const entry = { index: kept.length, file };
+                bucket.push(entry);
+                kept.push(file);
+                continue;
+            }
+            if (compareFileQuality(file, match.file)) {
+                kept[match.index] = file;
+                match.file = file;
+            }
+            continue;
         }
 
-        let bucket = buckets.get(key);
-        if (!bucket) {
-            bucket = [];
-            buckets.set(key, bucket);
+        const parsed = extractMovieTitle(file.file_name);
+        const titleKey = normalizeTitleKey(parsed.title);
+        if (!titleKey) {
+            kept.push(file);
+            continue;
         }
+        const year = parsed.year || null;
+        const key = `movie:${titleKey}`;
+        let bucket = buckets.get(key);
 
         // A missing year must not split a film into two entries. Two files that
         // BOTH name a year are only the same film when the years agree, so
         // remakes sharing a title (The Thing 1982 / 2011) stay separate.
-        const match = bucket.find(entry =>
-            entry.year === null || year === null || entry.year === year);
+        if (bucket) {
+            const match = bucket.find(entry =>
+                entry.year === null || year === null || entry.year === year);
+            if (match) {
+                if (compareFileQuality(file, match.file)) {
+                    kept[match.index] = file;
+                    match.file = file;
+                    if (year !== null) match.year = year;
+                }
+                continue;
+            }
+        }
 
-        if (!match) {
-            bucket.push({ index: kept.length, year, file });
-            kept.push(file);
+        // Fallback for names that differ by an unknown channel word: compare
+        // meaningful tokens and require matching runtime when titles differ.
+        const tokens = titleMatchTokens(parsed.title);
+        const candidate = { tokens, year, file };
+        const fuzzy = movies.find(entry => titlesLikelySame(entry, candidate));
+        if (fuzzy) {
+            if (compareFileQuality(file, fuzzy.file)) {
+                kept[fuzzy.index] = file;
+                fuzzy.file = file;
+                if (year !== null) fuzzy.year = year;
+            }
             continue;
         }
 
-        // Same film: keep the better copy.
-        if (compareFileQuality(file, match.file)) {
-            kept[match.index] = file;
-            match.file = file;
-            if (year !== null) match.year = year;
+        const entry = { index: kept.length, file, year, tokens };
+        kept.push(file);
+        if (!bucket) {
+            bucket = [];
+            buckets.set(key, bucket);
         }
+        bucket.push(entry);
+        movies.push(entry);
     }
 
     console.log(`Deduplication: ${files.length} files -> ${kept.length} unique files`);
@@ -2968,22 +3275,63 @@ function compareFileQuality(file1, file2) {
  * provider stay valid for the full 24h cache TTL, so without this a stale record
  * with an empty Plot would keep suppressing descriptions until it expired.
  */
-const IMDB_CACHE_VERSION = 'v2';
+const IMDB_CACHE_VERSION = 'v3';
+const resolvedMovieInfo = new Map();
+
+function resolvedInfoKey(title, year, hint = 'auto') {
+    const kind = hint === 'tv' ? 'tv' : 'auto';
+    return `${IMDB_CACHE_VERSION}_resolved_${kind}_${normalizeTitleKey(title)}_${year || ''}`;
+}
+
+function readResolvedInfo(key) {
+    if (resolvedMovieInfo.has(key)) return resolvedMovieInfo.get(key);
+    const cached = getCacheItem(key);
+    if (cached) {
+        resolvedMovieInfo.set(key, cached);
+        return cached;
+    }
+    return null;
+}
+
+function storeResolvedInfo(key, data) {
+    if (!data) return;
+    resolvedMovieInfo.set(key, data);
+    setCacheItem(key, data);
+}
+
+/**
+ * Synchronous cache lookup used while rendering cards so already-resolved
+ * titles do not flash placeholders on every re-render.
+ */
+function getCachedMovieInfo(filename, hint = 'auto') {
+    const { title, year } = extractMovieTitle(filename);
+    if (!title) return null;
+    return readResolvedInfo(resolvedInfoKey(title, year, hint));
+}
+
+function getCachedSeriesInfo(showName) {
+    const title = (showName || '').trim();
+    if (!title) return null;
+    return readResolvedInfo(resolvedInfoKey(title, null, 'tv'));
+}
 
 /**
  * Search IMDb via Rust backend - with TTL cache
  * Returns a normalized movieData object with the same shape used throughout the UI.
  */
-async function searchIMDb(title) {
+async function searchIMDb(title, { year = null, kind = null } = {}) {
     if (!title) return null;
 
-    const cacheKey = `${IMDB_CACHE_VERSION}_imdb_${title.toLowerCase()}`;
+    const cacheKey = `${IMDB_CACHE_VERSION}_imdb_${kind || 'any'}_${normalizeTitleKey(title)}_${year || ''}`;
 
     const cached = getCacheItem(cacheKey);
     if (cached !== null) return cached;
 
     try {
-        const response = await fetch(buildBackendUrl(`/movie/${encodeURIComponent(title)}`));
+        const params = {};
+        if (year) params.year = String(year);
+        if (kind === 'tv' || kind === 'movie') params.kind = kind;
+        const response = await fetch(buildBackendUrl(`/movie/${encodeURIComponent(title)}`, params));
         if (!response.ok) {
             // Don't cache 404s — a different variant might succeed
             return null;
@@ -3019,111 +3367,145 @@ async function searchIMDb(title) {
 }
 
 /**
- * Normalize a raw candidate string into a clean title for querying
+ * Check that an IMDb result actually corresponds to the parsed filename title,
+ * so a noisy query cannot silently attach an unrelated movie's poster.
  */
-function normalizeCandidate(raw) {
-    return raw
-        .replace(/[._]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .replace(/[\s\-_.,;:!?()[\]{}]+$/, '')
-        .replace(/\b\w/g, c => c.toUpperCase())
-        .trim();
+function titleMatchStats(parsedTitle, resultTitle) {
+    const a = titleMatchTokens(parsedTitle);
+    const b = titleMatchTokens(resultTitle);
+    const setB = new Set(b);
+    const matched = a.filter(token => setB.has(token)).length;
+    const coverage = a.length ? matched / a.length : 0;
+    const union = new Set([...a, ...b]).size;
+    const jaccard = union ? matched / union : 0;
+    return { a, b, matched, coverage, jaccard };
 }
 
-/**
- * Build all title variants to try, using multiple independent extraction strategies
- * on both the cleaned title and the raw filename.
- * @param {string} cleanedTitle - Output of extractMovieTitle
- * @param {string} year - Extracted year (or null)
- * @param {string} rawFilename - Original filename
- */
-function buildTitleVariants(cleanedTitle, year, rawFilename = '') {
-    const candidates = [];
+function titlesMatchForMetadata(parsedTitle, resultTitle) {
+    const { a, b, coverage, jaccard } = titleMatchStats(parsedTitle, resultTitle);
+    if (!a.length || !b.length) return false;
+    if (coverage >= 0.85 && jaccard >= 0.7) return true;
+    return coverage >= 0.75 && b.length <= a.length && jaccard >= 0.7;
+}
 
-    // --- Strategy 1: cleaned title (full + progressively shorter) ---
-    const t = cleanedTitle.trim();
-    candidates.push(t);
-    const words = t.split(' ');
-    if (words.length > 4) candidates.push(words.slice(0, 4).join(' '));
-    if (words.length > 3) candidates.push(words.slice(0, 3).join(' '));
-    if (words.length > 2) candidates.push(words.slice(0, 2).join(' '));
+function isReasonableMetadata(parsedTitle, parsedYear, result) {
+    if (!result || !result.Title) return false;
+    const stats = titleMatchStats(parsedTitle, result.Title);
+    if (!stats.a.length || !stats.b.length) return false;
 
-    // --- Strategy 2: raw filename split at first quality/noise token ---
-    if (rawFilename) {
-        const noExt = rawFilename.replace(/\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|vob|rmvb|rm|3gp)$/i, '');
-
-        // Cut at first quality/source/codec token
-        const noisePattern = /[\s._\-[\(](2160p?|1080p?|720p?|480p?|4K|UHD|BluRay|BRRip|BDRip|WEBRip|WEB[-.]?DL|HDTV|DVDRip|HEVC|x264|x265|H\.?264|H\.?265|REMUX|PROPER|REPACK)/i;
-        const noiseMatch = noExt.match(noisePattern);
-        if (noiseMatch) {
-            const beforeNoise = noExt.slice(0, noiseMatch.index);
-            candidates.push(normalizeCandidate(beforeNoise));
-        }
-
-        // Cut at year position (everything before the year)
-        const yearInRaw = noExt.match(/[\s._\-\[(]((?:19|20)\d{2})[\s._\-\])]|$/);
-        if (yearInRaw) {
-            const beforeYear = noExt.slice(0, yearInRaw.index);
-            candidates.push(normalizeCandidate(beforeYear));
-        }
-
-        // Cut at first opening bracket/paren
-        const bracketMatch = noExt.match(/[\[(]/);
-        if (bracketMatch) {
-            const beforeBracket = noExt.slice(0, bracketMatch.index);
-            candidates.push(normalizeCandidate(beforeBracket));
-        }
-
-        // Split on channel-style separators (+, |, @) and take first part
-        const pipeParts = noExt.split(/[+|@~]/);
-        if (pipeParts.length > 1) {
-            candidates.push(normalizeCandidate(pipeParts[0]));
+    let yearMatches = false;
+    if (parsedYear) {
+        const resultYear = parseInt(String(result.Year || '').slice(0, 4), 10);
+        if (Number.isFinite(resultYear) && resultYear > 1800) {
+            if (Math.abs(resultYear - Number(parsedYear)) > 1) return false;
+            yearMatches = true;
         }
     }
 
-    // --- Strategy 3: title with year appended (IMDb suggestion handles "Inception 2010") ---
-    if (year) {
-        candidates.push(`${t} ${year}`);
-        if (words.length > 3) candidates.push(`${words.slice(0, 3).join(' ')} ${year}`);
-    }
-
-    // Deduplicate, filter too-short or empty
-    const seen = new Set();
-    return candidates
-        .map(c => (c || '').trim())
-        .filter(c => {
-            if (c.length < 2) return false;
-            if (seen.has(c.toLowerCase())) return false;
-            seen.add(c.toLowerCase());
-            return true;
-        });
+    if (stats.coverage >= 0.85 && stats.jaccard >= 0.7) return true;
+    if (stats.coverage >= 0.75 && stats.b.length <= stats.a.length && stats.jaccard >= 0.7) return true;
+    // A matching year lets us tolerate one unknown noise word from a filename.
+    return yearMatches && stats.coverage >= 0.65 && stats.jaccard >= 0.6;
 }
 
 /**
- * Search movie info via IMDb Rust backend.
- * Multi-attempt: tries progressively shorter title variants on failure.
- * Includes request deduplication to prevent duplicate API calls.
+ * Build query variants from the cleaned title. The full title is tried first;
+ * shorter prefixes are a fallback, and every result is validated against the
+ * full parsed title before being accepted.
+ */
+function buildTitleVariants(cleanedTitle, year) {
+    const variants = [];
+    const add = (title, variantYear = year) => {
+        const clean = (title || '').trim();
+        if (clean.length < 2) return;
+        const key = `${clean.toLowerCase()}|${variantYear || ''}`;
+        if (variants.some(variant => variant.key === key)) return;
+        variants.push({ key, title: clean, year: variantYear });
+    };
+
+    const title = (cleanedTitle || '').trim();
+    add(title);
+    if (title.includes(' - ')) {
+        const head = title.split(' - ')[0].trim();
+        if (head.length >= 2) add(head);
+    }
+    const words = title.split(/\s+/).filter(Boolean);
+    if (words.length > 5) {
+        add(words.slice(0, 5).join(' '));
+        add(words.slice(0, 4).join(' '));
+    } else if (words.length > 4) {
+        add(words.slice(0, 4).join(' '));
+    } else if (words.length > 3) {
+        add(words.slice(0, 3).join(' '));
+    }
+    return variants;
+}
+
+/**
+ * Search movie info via IMDb Rust backend, with validation and request dedupe.
  * @param {string} filename
- * @param {'auto'|'movie'|'tv'} hint - Unused, kept for call-site compatibility
+ * @param {'auto'|'movie'|'tv'} hint
  */
 async function searchMovieInfo(filename, hint = 'auto') {
     const { title, year } = extractMovieTitle(filename);
     if (!title || title.length < 2) return null;
 
-    const dedupeKey = `movie_${title.toLowerCase()}_${year || ''}`;
+    const effectiveHint = hint === 'tv' ? 'tv' : 'auto';
+    const resolvedKey = resolvedInfoKey(title, year, effectiveHint);
+    const cachedResolved = readResolvedInfo(resolvedKey);
+    if (cachedResolved) return cachedResolved;
 
+    const dedupeKey = `movie_${effectiveHint}_${title.toLowerCase()}_${year || ''}`;
     if (pendingMovieRequests.has(dedupeKey)) {
         return pendingMovieRequests.get(dedupeKey);
     }
 
     const fetchPromise = (async () => {
-        const variants = buildTitleVariants(title, year, filename);
-
-        for (const t of variants) {
-            const result = await searchIMDb(t);
-            if (result) return result;
+        for (const variant of buildTitleVariants(title, year)) {
+            const result = await searchIMDb(variant.title, {
+                year: variant.year,
+                kind: effectiveHint === 'tv' ? 'tv' : null,
+            });
+            if (result && isReasonableMetadata(title, year, result)) {
+                storeResolvedInfo(resolvedKey, result);
+                return result;
+            }
         }
+        return null;
+    })();
 
+    pendingMovieRequests.set(dedupeKey, fetchPromise);
+
+    try {
+        return await fetchPromise;
+    } finally {
+        pendingMovieRequests.delete(dedupeKey);
+    }
+}
+
+/**
+ * Series names come from `groupMediaBySeries` already cleaned, so query them
+ * directly instead of re-parsing them as filenames.
+ */
+async function searchSeriesInfo(showName) {
+    const title = (showName || '').trim();
+    if (!title || title.length < 2) return null;
+
+    const resolvedKey = resolvedInfoKey(title, null, 'tv');
+    const cachedResolved = readResolvedInfo(resolvedKey);
+    if (cachedResolved) return cachedResolved;
+
+    const dedupeKey = `series_${title.toLowerCase()}`;
+    if (pendingMovieRequests.has(dedupeKey)) {
+        return pendingMovieRequests.get(dedupeKey);
+    }
+
+    const fetchPromise = (async () => {
+        const result = await searchIMDb(title, { kind: 'tv' });
+        if (result && isReasonableMetadata(title, null, result)) {
+            storeResolvedInfo(resolvedKey, result);
+            return result;
+        }
         return null;
     })();
 
@@ -3165,6 +3547,124 @@ function getTelegramThumbUrl(file) {
 }
 
 // ===========================================
+// METADATA HYDRATION QUEUE
+// ===========================================
+// Runs independently of grid re-renders so indexing another page never cancels
+// in-flight poster lookups. Results patch any rendered card for that movie.
+
+const metadataQueue = [];
+const queuedMetadataJobs = new Set();
+const failedMetadataUntil = new Map();
+let metadataActive = 0;
+const MAX_METADATA_ACTIVE = 6;
+const METADATA_RETRY_MS = 10 * 60 * 1000;
+let currentSeriesMap = new Map();
+
+function movieCardSelector(file) {
+    const source = file.sourceId && file.sourceId !== 'me' ? file.sourceId : '';
+    return `.movie-card[data-message-id="${file.message_id}"][data-open-source-id="${source}"]`;
+}
+
+function applyMovieMetadata(file, data) {
+    const cards = document.querySelectorAll(movieCardSelector(file));
+    if (!cards.length) return;
+    const title = data?.Title || extractMovieTitle(file.file_name).title;
+    const inner = movieCardContents(file, data);
+    for (const card of cards) {
+        card.dataset.omdb = JSON.stringify(data);
+        card.setAttribute('aria-label', `View ${title}`);
+        card.classList.remove('poster-error');
+        card.innerHTML = inner;
+    }
+}
+
+function applySeriesMetadata(showKey, data) {
+    const card = document.querySelector(`.series-card[data-show-name="${showKey}"]`);
+    if (!card) return;
+    card.dataset.omdb = JSON.stringify(data);
+    const poster = data?.Poster && data.Poster !== 'N/A' ? data.Poster : null;
+    if (!poster) return;
+    const artwork = card.querySelector('.series-card__artwork');
+    if (!artwork) return;
+    let img = artwork.querySelector('.series-card__poster');
+    if (!img) {
+        img = document.createElement('img');
+        img.className = 'series-card__poster';
+        img.alt = data?.Title || card.querySelector('.series-card__title')?.textContent || '';
+        img.loading = 'lazy';
+        const placeholder = artwork.querySelector('.series-card__placeholder');
+        if (placeholder) placeholder.replaceWith(img);
+        else artwork.prepend(img);
+    }
+    if (img.getAttribute('src') !== poster) {
+        img.dataset.fallbackUsed = '';
+        img.src = poster;
+        card.classList.remove('poster-error');
+    }
+}
+
+function queueMovieMetadata(files) {
+    let changed = false;
+    for (const file of files) {
+        if (!file?.file_name) continue;
+        const parsed = extractMovieTitle(file.file_name);
+        if (!parsed.title) continue;
+        if (getCachedMovieInfo(file.file_name)) continue;
+        const key = resolvedInfoKey(parsed.title, parsed.year, 'auto');
+        const failedUntil = failedMetadataUntil.get(key);
+        if (failedUntil && failedUntil > Date.now()) continue;
+        if (queuedMetadataJobs.has(key)) continue;
+        queuedMetadataJobs.add(key);
+        metadataQueue.push({ type: 'movie', file, key });
+        changed = true;
+    }
+    if (changed) pumpMetadataQueue();
+}
+
+function queueSeriesMetadata(series) {
+    let changed = false;
+    for (const show of series.values()) {
+        if (getCachedSeriesInfo(show.name)) continue;
+        const key = resolvedInfoKey(show.name, null, 'tv');
+        const failedUntil = failedMetadataUntil.get(key);
+        if (failedUntil && failedUntil > Date.now()) continue;
+        if (queuedMetadataJobs.has(key)) continue;
+        queuedMetadataJobs.add(key);
+        metadataQueue.push({
+            type: 'series',
+            showName: show.name,
+            showKey: show.nameKey,
+            key,
+        });
+        changed = true;
+    }
+    if (changed) pumpMetadataQueue();
+}
+
+function pumpMetadataQueue() {
+    while (metadataActive < MAX_METADATA_ACTIVE && metadataQueue.length > 0) {
+        const job = metadataQueue.shift();
+        metadataActive++;
+        const lookup = job.type === 'series'
+            ? searchSeriesInfo(job.showName)
+            : searchMovieInfo(job.file.file_name);
+        Promise.resolve(lookup).then(data => {
+            if (!data) {
+                failedMetadataUntil.set(job.key, Date.now() + METADATA_RETRY_MS);
+                return;
+            }
+            failedMetadataUntil.delete(job.key);
+            if (job.type === 'series') applySeriesMetadata(job.showKey, data);
+            else applyMovieMetadata(job.file, data);
+        }).catch(() => {}).finally(() => {
+            queuedMetadataJobs.delete(job.key);
+            metadataActive--;
+            pumpMetadataQueue();
+        });
+    }
+}
+
+// ===========================================
 // MOVIE GRID RENDERING (OPTIMIZED)
 // ===========================================
 
@@ -3201,90 +3701,69 @@ async function renderMovieGrid() {
         renderSectionRowOptimized(allMovies.slice(0, 15), elements.latestReleasesRow);
     }
 
-    // 2. Render Main Grid with series and movies
+    // 2. Render Main Grid with series and movies (synchronously from cache)
     if (elements.movieGrid) {
-        // Render series cards first
-        const seriesCards = [];
+        // Reuse existing card nodes across re-renders; rebuilding every image on
+        // each indexing page used to make background loading visibly janky.
+        const existingNodes = new Map();
+        for (const child of elements.movieGrid.children) {
+            const key = child.dataset.cardKey;
+            if (key) existingNodes.set(key, child);
+        }
+        const makeNode = (html) => {
+            const template = document.createElement('template');
+            template.innerHTML = html.trim();
+            return template.content.firstElementChild;
+        };
+
+        const desired = [];
         for (const show of series.values()) {
-            // We can also optimize series card rendering by not blocking entirely, 
-            // but there are usually fewer series than movies
-            seriesCards.push(await renderSeriesCard(show));
+            const key = `series:${show.nameKey}`;
+            const latestId = Math.max(...[...show.seasons.values()].flat().map(file => file.message_id));
+            let node = existingNodes.get(key);
+            if (!node) {
+                node = makeNode(renderSeriesCard(show, getCachedSeriesInfo(show.name)));
+            } else {
+                node.dataset.added = String(latestId);
+                const meta = node.querySelector('.series-card__meta');
+                if (meta) {
+                    meta.innerHTML = `<span>${show.totalSeasons} season${show.totalSeasons > 1 ? 's' : ''}</span><span>·</span><span>${show.totalEpisodes} episodes</span>`;
+                }
+            }
+            if (node) desired.push(node);
         }
 
-        // Render movie cards immediately without waiting for API
-        const movieCardsHTML = [];
-        for (let i = 0; i < movies.length; i++) {
-            const file = movies[i];
-            movieCardsHTML.push(renderMovieCardHTML(file, null));
+        for (const file of movies) {
+            const key = `movie:${file.sourceId || 'me'}:${file.message_id}`;
+            let node = existingNodes.get(key);
+            if (!node) node = makeNode(renderMovieCardHTML(file, getCachedMovieInfo(file.file_name)));
+            if (node) desired.push(node);
         }
 
-        // Ignore a slower metadata response after a newer filter selection.
+        // Ignore a slower partial render after a newer filter selection.
         if (renderGeneration !== movieGridRenderGeneration) return;
-        elements.movieGrid.innerHTML = seriesCards.join('') + movieCardsHTML.join('');
-        const cards = [...elements.movieGrid.children].sort((a, b) => librarySort === 'title'
-            ? a.querySelector('h3').textContent.localeCompare(b.querySelector('h3').textContent)
+        desired.sort((a, b) => librarySort === 'title'
+            ? (a.querySelector('h3')?.textContent || '').localeCompare(b.querySelector('h3')?.textContent || '')
             : Number(b.dataset.added) - Number(a.dataset.added));
-        elements.movieGrid.replaceChildren(...cards);
+        elements.movieGrid.replaceChildren(...desired);
 
         // Attach series card click listeners
         attachSeriesCardListeners(series);
 
-        // Fetch movie info in background to avoid blocking the UI
-        setTimeout(async () => {
-            for (let i = 0; i < movies.length; i += 10) {
-                if (renderGeneration !== movieGridRenderGeneration) return;
-
-                const batch = movies.slice(i, i + 10);
-                const infoMap = await batchFetchMovieInfo(batch, 5);
-
-                if (renderGeneration !== movieGridRenderGeneration) return;
-                
-                for (const file of batch) {
-                    const data = infoMap.get(file.file_name);
-                    if (data) {
-                        const card = elements.movieGrid.querySelector(`.movie-card[data-message-id="${file.message_id}"]`);
-                        if (card) {
-                            // Create a temporary container to generate the updated inner HTML
-                            const tempDiv = document.createElement('div');
-                            tempDiv.innerHTML = renderMovieCardHTML(file, data);
-                            const updatedCard = tempDiv.firstElementChild;
-                            if (updatedCard) {
-                                card.innerHTML = updatedCard.innerHTML;
-                                card.dataset.omdb = JSON.stringify(data);
-                            }
-                        }
-                    }
-                }
-                await new Promise(r => setTimeout(r, 50));
-            }
-        }, 100);
+        // Queue missing metadata; the shared queue patches cards as results land.
+        if (libraryFilter !== 'series') queueMovieMetadata(movies);
+        if (libraryFilter !== 'movies') queueSeriesMetadata(series);
     }
 }
 
 /**
- * Render a horizontal scrolling row of movies (OPTIMIZED with batch fetch)
+ * Render a horizontal scrolling row of movies.
  */
-async function renderSectionRowOptimized(files, container) {
+function renderSectionRowOptimized(files, container) {
     if (!container) return;
     if (files.length === 0) { container.innerHTML = ''; return; }
-    const generation = String(Number(container.dataset.renderGeneration || 0) + 1);
-    container.dataset.renderGeneration = generation;
-
-    // Render Skeletons first for immediate feedback
-    container.innerHTML = files.map((file, index) => `
-        <div class="movie-card movie-card--skeleton" data-row-index="${index}"></div>
-    `).join('');
-
-    // Batch fetch all movie info at once
-    const movieInfoMap = await batchFetchMovieInfo(files, 5);
-    if (container.dataset.renderGeneration !== generation) return;
-
-    // Update all cards with fetched data
-    for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const movieData = movieInfoMap.get(file.file_name) || null;
-        updateMovieCard(file, movieData, i, container, 'row');
-    }
+    container.innerHTML = files.map(file => renderMovieCardHTML(file, getCachedMovieInfo(file.file_name))).join('');
+    queueMovieMetadata(files);
 }
 
 /**
@@ -3293,29 +3772,11 @@ async function renderSectionRowOptimized(files, container) {
 async function renderSearchGrid(files, sectionTitle = 'In your library') {
     const grid = elements.searchResults;
     if (!grid) return;
-    const generation = String(Number(grid.dataset.renderGeneration || 0) + 1);
-    grid.dataset.renderGeneration = generation;
     elements.searchSectionTitle.textContent = sectionTitle;
-    elements.searchEmpty.style.display = files?.length ? 'none' : 'flex';
-    grid.innerHTML = (files || []).map(file => renderMovieCardHTML(file, null)).join('');
-
-    for (let i = 0; i < (files?.length || 0); i += 10) {
-        const batch = files.slice(i, i + 10);
-        const info = await batchFetchMovieInfo(batch, 5);
-        if (grid.dataset.renderGeneration !== generation) return;
-        for (const file of batch) {
-            const card = [...grid.children].find(item =>
-                Number(item.dataset.messageId) === file.message_id &&
-                (item.dataset.openSourceId || 'me') === (file.sourceId || 'me'));
-            if (card && info.get(file.file_name)) card.innerHTML = movieCardContents(file, info.get(file.file_name));
-        }
-    }
-}
-
-function updateMovieCard(file, movieData, index, container, type = 'grid') {
-    const selector = type === 'row' ? `[data-row-index="${index}"]` : `[data-index="${index}"]`;
-    const card = container.querySelector(selector);
-    if (card) card.outerHTML = renderMovieCardHTML(file, movieData);
+    const list = files || [];
+    elements.searchEmpty.style.display = list.length ? 'none' : 'flex';
+    grid.innerHTML = list.map(file => renderMovieCardHTML(file, getCachedMovieInfo(file.file_name))).join('');
+    queueMovieMetadata(list);
 }
 
 // ===========================================
@@ -3325,20 +3786,19 @@ function updateMovieCard(file, movieData, index, container, type = 'grid') {
 /**
  * Render series card (collapsed view)
  */
-async function renderSeriesCard(show) {
-    // Fetch series info via IMDb Rust backend
-    const movieData = await searchMovieInfo(show.name, 'tv');
-    const posterUrl = movieData?.Poster && movieData.Poster !== 'N/A'
-        ? movieData.Poster
+function renderSeriesCard(show, movieData = undefined) {
+    const data = movieData === undefined ? getCachedSeriesInfo(show.name) : movieData;
+    const posterUrl = data?.Poster && data.Poster !== 'N/A'
+        ? data.Poster
         : null;
 
     const totalSeasons = show.totalSeasons;
     const totalEpisodes = show.totalEpisodes;
     return `
-        <div class="series-card" role="button" tabindex="0" aria-label="Browse ${escapeAttr(show.name)} episodes" data-added="${Math.max(...[...show.seasons.values()].flat().map(file => file.message_id))}" data-show-name="${escapeAttr(show.nameKey)}">
+        <div class="series-card" role="button" tabindex="0" aria-label="Browse ${escapeAttr(show.name)} episodes" data-card-key="series:${escapeAttr(show.nameKey)}" data-added="${Math.max(...[...show.seasons.values()].flat().map(file => file.message_id))}" data-show-name="${escapeAttr(show.nameKey)}">
             <div class="series-card__artwork">
             ${posterUrl ?
-            `<img class="series-card__poster" src="${posterUrl}" alt="${escapeHtml(show.name)}" loading="lazy">` :
+            `<img class="series-card__poster" src="${escapeAttr(posterUrl)}" alt="${escapeAttr(show.name)}" loading="lazy">` :
             `<div class="series-card__placeholder">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                         <rect x="2" y="4" width="20" height="16" rx="2"/>
@@ -3346,7 +3806,7 @@ async function renderSeriesCard(show) {
                     </svg>
                 </div>`
         }
-            <div class="series-card__badge">TV SERIES</div>
+            <div class="series-card__badge">SERIES</div>
             </div>
             <div class="series-card__info">
                 <h3 class="series-card__title">${escapeHtml(show.name)}</h3>
@@ -3440,8 +3900,8 @@ function renderSeasonsList(show) {
                     ${episodes.map((ep, idx) => `
                         <div class="episode-item" 
                              data-message-id="${ep.message_id}" 
-                             data-file-name="${escapeHtml(ep.file_name)}"
-                             data-source-id="${ep.sourceId || 'me'}">
+                             data-file-name="${escapeAttr(ep.file_name)}"
+                             data-source-id="${escapeAttr(ep.sourceId || 'me')}">
                             <div class="episode-number">${ep.episode}</div>
                             <div class="episode-info">
                                 <span class="episode-title">Episode ${ep.episode}</span>
@@ -3490,25 +3950,29 @@ function movieCardContents(file, movieData) {
 }
 
 function renderMovieCardHTML(file, movieData) {
-    const title = movieData?.Title || extractMovieTitle(file.file_name).title;
+    const data = movieData || getCachedMovieInfo(file.file_name);
+    const title = data?.Title || extractMovieTitle(file.file_name).title;
     return `<div class="movie-card" role="button" tabindex="0" aria-label="View ${escapeAttr(title)}"
+        data-card-key="movie:${escapeAttr((file.sourceId || 'me') + ':' + file.message_id)}"
         data-message-id="${file.message_id}"
         data-added="${file.message_id}"
         data-file-name="${escapeAttr(file.file_name)}"
         data-open-message-id="${file.message_id}"
         data-open-file-name="${escapeAttr(file.file_name)}"
         data-open-source-id="${file.sourceId && file.sourceId !== 'me' ? escapeAttr(file.sourceId) : ''}"
-        data-omdb="${escapeAttr(JSON.stringify(movieData || {}))}">${movieCardContents(file, movieData)}</div>`;
+        data-omdb="${escapeAttr(JSON.stringify(data || {}))}">${movieCardContents(file, data)}</div>`;
 }
 
 /**
  * Attach click listeners to series cards
  */
 function attachSeriesCardListeners(seriesMap) {
+    currentSeriesMap = seriesMap;
     document.querySelectorAll('.series-card').forEach(card => {
+        if (card.dataset.listenersBound === '1') return;
+        card.dataset.listenersBound = '1';
         card.addEventListener('click', () => {
-            const showName = card.dataset.showName;
-            expandSeries(showName, seriesMap);
+            expandSeries(card.dataset.showName, currentSeriesMap);
         });
     });
 }
@@ -3518,6 +3982,12 @@ function attachSeriesCardListeners(seriesMap) {
 // ============================================
 
 function setupEventListeners() {
+    // Live demo + repo/About links
+    document.getElementById('try-demo-btn')?.addEventListener('click', () => openRepoLink('demo'));
+    document.querySelectorAll('[data-repo-link]').forEach(button => {
+        button.addEventListener('click', () => openRepoLink(button.dataset.repoLink));
+    });
+
     // Auth buttons
     elements.phoneBtn.addEventListener('click', submitPhoneNumber);
     elements.useQrBtn.addEventListener('click', beginQrLogin);
@@ -3816,6 +4286,12 @@ async function init() {
         showError('Local streaming backend unavailable');
         return;
     }
+
+    invoke('get_app_version').then(version => {
+        if (!version) return;
+        const label = document.getElementById('app-version-info');
+        if (label) label.textContent = `Mirai Stream ${version}`;
+    }).catch(() => {});
 
     // Trigger auth check
     checkAuthOnStart();

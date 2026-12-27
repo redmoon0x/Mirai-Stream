@@ -4,7 +4,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Mirai Stream — Your library</title>
+  <title>Mirai Stream — Private Media Library</title>
+  <link rel="icon" type="image/png" href="logo.png">
   <!-- Preconnect to external APIs for faster first requests -->
   <link rel="preconnect" href="https://m.media-amazon.com">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -39,9 +40,9 @@
         <aside class="auth-intro">
           <div class="auth-wordmark"><img src="logo.png" alt="" width="32" height="32"><span>mirai<span class="wordmark-dot">.</span></span></div>
           <div class="auth-intro__body">
-            <span class="eyebrow">A cinema of your own</span>
-            <h1>Your collection.<br>Your kind of cinema.</h1>
-            <p>All the films and shows you keep on Telegram, in a space made for watching.</p>
+            <span class="eyebrow">Your private media drive</span>
+            <h1>Your files.<br>Your private library.</h1>
+            <p>The videos and audio you keep in your own Telegram account, organized in one place.</p>
             <div class="auth-library-art" aria-hidden="true">
               <div class="auth-film"><span>01 / THE COLLECTION</span><svg viewBox="0 0 120 140" fill="none"><circle cx="60" cy="70" r="38"/><circle cx="60" cy="70" r="25"/><path d="m52 55 24 15-24 15Z"/></svg><strong>Press play.</strong></div>
               <div class="auth-film auth-film--back"><span>02 / ORIGINAL QUALITY</span><div class="auth-film__lines"></div><strong>No compromises.</strong></div>
@@ -54,7 +55,7 @@
           <div class="auth-header">
             <img src="logo.png" alt="Mirai Stream" class="auth-logo">
             <h1 class="auth-brand">Mirai Stream</h1>
-            <p class="auth-tagline">Your Cloud Cinema</p>
+            <p class="auth-tagline">Your private media library</p>
           </div>
 
           <div class="auth-divider"></div>
@@ -105,6 +106,11 @@
             <button id="password-btn" class="btn btn-primary btn-auth">Submit</button>
           </div>
 
+          <div class="auth-demo">
+            <button id="try-demo-btn" class="btn btn-secondary btn-auth" type="button">Try the live demo</button>
+            <p class="hint">No Telegram account needed — opens the browser demo.</p>
+          </div>
+
           <div id="auth-error" class="error-message" style="display: none;" role="alert"></div>
           <div id="auth-loading" class="loading" style="display: none;">
             <div class="spinner"></div>
@@ -112,6 +118,7 @@
           </div>
 
           <!-- Footer info -->
+          <p class="auth-requirement">Playback uses VLC or mpv, installed separately.</p>
           <p class="auth-footer">
             <svg viewBox="0 0 24 24" fill="currentColor" width="14" height="14">
               <path
@@ -189,8 +196,8 @@
           </button>
           <div class="sidebar-note">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="19" height="19"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7z"/><path d="m8 12 3 3 5-6"/></svg>
-            <strong>Your own little cinema.</strong>
-            <p>Original quality. No extra storage. Just your collection.</p>
+            <strong>Your private media library.</strong>
+            <p>Original quality, straight from your Telegram account. No extra storage servers.</p>
           </div>
         </div>
         <div class="sidebar-bottom">
@@ -234,18 +241,18 @@
           <div class="hero-gradient"></div>
           <div class="hero-content">
             <div class="hero-eyebrow"><span></span>In the spotlight</div>
-            <h2 class="hero-title" id="hero-title">Your next great watch</h2>
+            <h2 class="hero-title" id="hero-title">Featured media</h2>
             <div class="hero-meta" id="hero-meta">
               <span class="hero-badge">HD</span>
             </div>
-            <p class="hero-description" id="hero-description">Select a movie to see details</p>
+            <p class="hero-description" id="hero-description">Select an item to see details</p>
             <div class="hero-genres" id="hero-genres"></div>
             <div class="hero-actions">
               <button class="btn btn-primary btn-lg" id="hero-play-btn">
                 <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20">
                   <path d="M8 5v14l11-7z" />
                 </svg>
-                Watch now
+                Play
               </button>
               <button class="btn btn-hero-secondary" id="hero-details-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" width="18" height="18"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v1"/></svg>Details</button>
             </div>
@@ -290,8 +297,8 @@
           <div class="collection-toolbar">
             <div class="collection-filters" role="group" aria-label="Filter collection">
               <button type="button" class="collection-filter active" data-library-filter="all" aria-pressed="true">All titles</button>
-              <button type="button" class="collection-filter" data-library-filter="movies" aria-pressed="false">Movies</button>
-              <button type="button" class="collection-filter" data-library-filter="series" aria-pressed="false">TV shows</button>
+              <button type="button" class="collection-filter" data-library-filter="movies" aria-pressed="false">Videos</button>
+              <button type="button" class="collection-filter" data-library-filter="series" aria-pressed="false">Series</button>
             </div>
             <label class="collection-sort"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="16" height="16"><path d="M4 7h16M7 12h10M10 17h4"/></svg><span class="sr-only">Sort collection</span><select id="sort-select"><option value="recent">Recently added</option><option value="title">Title A–Z</option></select></label>
           </div>
@@ -309,7 +316,7 @@
                 d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" />
             </svg>
             <h3>A good collection starts somewhere.</h3>
-            <p>Add videos to your Telegram Saved Messages, or connect a channel to bring your library here.</p>
+            <p>Save videos in your Telegram Saved Messages, or connect a chat to bring your library here.</p>
             <button class="btn btn-primary" id="empty-add-source-btn" type="button">Connect a source</button>
           </div>
         </div>
@@ -317,15 +324,15 @@
         <!-- Search View (hidden by default) -->
         <div id="search-view" class="search-page" style="display: none;">
           <div class="search-page__header">
-            <span class="eyebrow">Find your next watch</span>
+            <span class="eyebrow">Find anything in your library</span>
             <h1 class="page-title">Search your library</h1>
-            <p class="page-description">Search films and shows across your Telegram chats.</p>
+            <p class="page-description">Search videos, audio and files across your connected chats.</p>
             <div class="search-bar">
               <svg class="search-bar__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="11" cy="11" r="8" />
                 <line x1="21" y1="21" x2="16.65" y2="16.65" />
               </svg>
-              <input type="text" id="search-input" class="search-bar__input" placeholder="Search movies, shows, or filenames…" aria-label="Search movies and shows">
+              <input type="text" id="search-input" class="search-bar__input" placeholder="Search your library…" aria-label="Search your library">
             </div>
           </div>
           <div class="search-page__content">
@@ -421,7 +428,7 @@
           <div class="settings-page__content">
             <span class="eyebrow">Make yourself at home</span>
             <h1 class="settings-page__title">Settings</h1>
-            <p class="page-description">Your account, library, and the way you watch.</p>
+            <p class="page-description">Your account, library, and how you use your media drive.</p>
 
             <!-- User Profile Section -->
             <div class="settings-section">
@@ -493,10 +500,18 @@
               </button>
             </div>
 
-            <!-- App Info -->
-            <div class="settings-section settings-section--footer">
-              <p class="settings-app-info">Mirai Stream</p>
-              <p class="settings-app-info">Powered by Telegram</p>
+            <!-- About -->
+            <div class="settings-section">
+              <h2 class="settings-section__title">About</h2>
+              <p class="settings-help">Mirai Stream is an open-source private media library for files in your own Telegram account. It is not affiliated with, endorsed by, or sponsored by Telegram. Use it only with content you have the right to access.</p>
+              <div class="settings-actions">
+                <button class="settings-action-btn" type="button" data-repo-link="star">Star on GitHub</button>
+                <button class="settings-action-btn" type="button" data-repo-link="releases">Check for updates</button>
+                <button class="settings-action-btn" type="button" data-repo-link="issues">Report an issue</button>
+                <button class="settings-action-btn" type="button" data-repo-link="demo">Try the live demo</button>
+              </div>
+              <p class="settings-app-info" id="app-version-info">Mirai Stream 0.3.0</p>
+              <p class="settings-app-info">Licensed under MIT OR Apache-2.0. Playback requires VLC or mpv.</p>
             </div>
           </div>
         </div>
@@ -560,7 +575,7 @@
           <div class="detail-modal__actions">
             <button class="btn btn-primary btn-lg" id="detail-play-btn">
               <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><path d="M8 5v14l11-7z"/></svg>
-              Watch Now
+              Play
             </button>
             <button class="btn btn-secondary btn-lg" id="detail-restart-btn" style="display:none;">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">

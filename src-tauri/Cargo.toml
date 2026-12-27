@@ -1,8 +1,10 @@
 [package]
 name = "mirai-stream"
-version = "0.2.2"
-description = "Mirai Stream - Your Cloud Cinema"
+version = "0.3.0"
+description = "Mirai Stream - Private media library and streaming client for Telegram"
 authors = ["Deviprasad Shetty"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/redmoon0x/Mirai-Stream"
 edition = "2021"
 
 [lib]
@@ -18,7 +20,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 
 # HTTP client for health checks
-reqwest = { version = "0.11", features = ["json"] }
+reqwest = { version = "0.12", features = ["json"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -31,14 +33,19 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "fs", "io-util"] }
 
 # Telegram (Grammers)
-grammers-client = "0.7.0"
-grammers-tl-types = "0.7.0"
-grammers-session = "0.7.0"
+grammers-client = "0.12.0"
+grammers-tl-types = "0.12.0"
+grammers-session = "0.12.0"
+# Read-only, for one-time migration of sessions written by 0.7.
+legacy_session = { package = "grammers-session", version = "0.7.0" }
+
+# Bounded caches and lock-free client snapshots
+moka = { version = "0.12", features = ["future"] }
+arc-swap = "1"
 
 # Web Server (Axum)
 axum = { version = "0.7" }
 tower-http = { version = "0.5", features = ["cors", "trace", "compression-gzip"] }
-tower = { version = "0.4", features = ["util"] }
 
 # Logging
 tracing = "0.1"
@@ -56,7 +63,7 @@ async-stream = "0.3"
 # RpcError is what the server's error names arrive in, and it is not re-exported
 # by grammers-client. Needed to build real InvocationError values in tests rather
 # than asserting against a stand-in.
-grammers-mtsender = "0.7.0"
+grammers-mtsender = "0.12.0"
 
 
 
@@ -64,3 +71,9 @@ grammers-mtsender = "0.7.0"
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

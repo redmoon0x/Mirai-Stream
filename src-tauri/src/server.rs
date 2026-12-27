@@ -45,8 +45,9 @@ pub async fn start_server(
                         "tauri://localhost"
                             | "http://tauri.localhost"
                             | "https://tauri.localhost"
-                            | "http://localhost"
-                            | "http://127.0.0.1"
+                            // Vite/dev server used by `npm run tauri dev`.
+                            | "http://localhost:1420"
+                            | "http://127.0.0.1:1420"
                     )
                 })
                 .unwrap_or(false)
@@ -165,15 +166,59 @@ pub struct StreamQuery {
 }
 
 #[derive(serde::Deserialize, Default)]
-pub struct TokenQuery {
+pub struct MovieDetailsQuery {
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 fn require_token(provided: Option<&str>, expected: &str) -> Result<(), StatusCode> {
     match provided {
         Some(token) if token == expected => Ok(()),
         _ => Err(StatusCode::UNAUTHORIZED),
+    }
+}
+
+fn thumbnail_content_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    }
+}
+
+fn content_disposition_for(filename: &str) -> String {
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename);
+    let ascii: String = base
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\r' && *c != '\n')
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '_' })
+        .collect();
+    format!("inline; filename=\"{}\"", ascii)
+}
+
+/// Only accept well-formed, single-token `type/subtype` MIME values. Telegram
+/// MIME strings come from the uploader, so never echo arbitrary text (control
+/// characters, parameters, or quotes) straight into a response header.
+fn is_safe_media_mime(mime_type: &str) -> bool {
+    let mut parts = mime_type.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(kind), Some(subtype), None) => {
+            matches!(kind, "video" | "audio")
+                && !subtype.is_empty()
+                && subtype
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_'))
+        }
+        _ => false,
     }
 }
 
@@ -186,7 +231,7 @@ fn content_type_for_media<'a>(mime_type: &'a str, filename: Option<&str>) -> &'a
         "audio/mp4" => "audio/mp4",
         "audio/ogg" => "audio/ogg",
         "audio/webm" => "audio/webm",
-        _ if mime_type.starts_with("video/") || mime_type.starts_with("audio/") => mime_type,
+        _ if is_safe_media_mime(mime_type) => mime_type,
         _ => match filename
             .and_then(|name| name.rsplit('.').next())
             .map(|ext| ext.to_ascii_lowercase())
@@ -428,7 +473,7 @@ async fn stream_video(
                     }
                 }
                 Err(e) => {
-                    yield Err(std::io::Error::new(std::io::ErrorKind::Other, e));
+                    yield Err(std::io::Error::other(e));
                     break;
                 }
             }
@@ -474,23 +519,29 @@ async fn stream_video(
         response = response.header(header::CONTENT_RANGE, content_range);
     }
 
-    Ok(response.body(body).unwrap())
+    if let Some(filename) = query.filename.as_deref().filter(|name| !name.is_empty()) {
+        response = response.header(header::CONTENT_DISPOSITION, content_disposition_for(filename));
+    }
+
+    response
+        .body(body)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// Get movie/series details from IMDb by title query
 async fn get_movie_details(
     Path(query): Path<String>,
-    Query(token_query): Query<TokenQuery>,
+    Query(query_params): Query<MovieDetailsQuery>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    if require_token(token_query.token.as_deref(), &state.auth_token).is_err() {
+    if require_token(query_params.token.as_deref(), &state.auth_token).is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Unauthorized" })),
         );
     }
 
-    match imdb::get_movie_poster(&query).await {
+    match imdb::get_movie_poster(&query, query_params.year, query_params.kind.as_deref()).await {
         Ok(Some(details)) => (StatusCode::OK, Json(serde_json::to_value(details).unwrap())),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -520,11 +571,12 @@ async fn get_thumbnail(
             StatusCode::NOT_FOUND
         })?;
 
+    let content_type = thumbnail_content_type(&thumb_data);
     let body = Body::from(thumb_data);
 
     Ok(Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "image/jpeg")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "public, max-age=86400") // Cache for 24 hours
         .body(body)
         .unwrap())
@@ -587,6 +639,44 @@ mod tests {
         assert_eq!(
             content_type_for_media("video/mp4", Some("misleading.mkv")),
             "video/mp4"
+        );
+    }
+
+    #[test]
+    fn content_type_rejects_unsafe_mime_values() {
+        assert_eq!(
+            content_type_for_media("video/mp4\r\nX-Injected: 1", Some("movie.mkv")),
+            "video/x-matroska"
+        );
+        assert_eq!(
+            content_type_for_media("video/mp4; charset=utf-8", None),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            content_type_for_media("text/html", Some("movie.mp4")),
+            "video/mp4"
+        );
+    }
+
+    #[test]
+    fn thumbnail_mime_sniffs_known_formats() {
+        assert_eq!(thumbnail_content_type(&[0x89, b'P', b'N', b'G', 0x0d]), "image/png");
+        assert_eq!(
+            thumbnail_content_type(b"RIFF\0\0\0\0WEBPVP8 "),
+            "image/webp"
+        );
+        assert_eq!(thumbnail_content_type(&[0xff, 0xd8, 0xff, 0xe0]), "image/jpeg");
+    }
+
+    #[test]
+    fn content_disposition_strips_paths_and_controls() {
+        assert_eq!(
+            content_disposition_for("..\\secret\\movie \"cut\".mkv\r\n"),
+            "inline; filename=\"movie cut.mkv\""
+        );
+        assert_eq!(
+            content_disposition_for("movie.mkv"),
+            "inline; filename=\"movie.mkv\""
         );
     }
 }

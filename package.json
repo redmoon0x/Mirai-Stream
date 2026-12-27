@@ -1,11 +1,21 @@
 {
   "name": "mirai-stream",
   "private": true,
-  "version": "0.2.2",
+  "version": "0.3.0",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/redmoon0x/Mirai-Stream.git"
+  },
+  "homepage": "https://github.com/redmoon0x/Mirai-Stream#readme",
+  "bugs": {
+    "url": "https://github.com/redmoon0x/Mirai-Stream/issues"
+  },
   "type": "module",
   "scripts": {
     "tauri": "tauri",
     "serve:dev": "serve --single --no-clipboard --listen 1420 src",
+    "build:demo": "node scripts/build-demo.mjs",
     "test:ui": "playwright test"
   },
   "devDependencies": {

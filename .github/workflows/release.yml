@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Write build-time Telegram credentials
+        shell: pwsh
+        env:
+          API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          if (-not $env:API_ID -or -not $env:API_HASH) {
+            throw 'TELEGRAM_API_ID and TELEGRAM_API_HASH repository secrets are required to build release binaries.'
+          }
+          "API_ID=$env:API_ID`nAPI_HASH=$env:API_HASH" | Out-File -FilePath .env -Encoding ascii -NoNewline
+          Add-Content -Path .env -Value "`n"
+
+      - name: Build Tauri installers
+        run: npm run tauri build
+
+      - name: Collect release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path artifacts -Force | Out-Null
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+
+          $exe = Get-ChildItem src-tauri/target/release -Filter 'mirai-stream.exe' -File | Select-Object -First 1
+          if (-not $exe) { throw 'release exe not found' }
+          Compress-Archive -Path $exe.FullName -DestinationPath "artifacts/Mirai-Stream_${version}_x64-portable.zip" -Force
+
+          $nsis = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter '*.exe' -File -ErrorAction Stop | Select-Object -First 1
+          Copy-Item $nsis.FullName "artifacts/$($nsis.Name)"
+
+          $msi = Get-ChildItem src-tauri/target/release/bundle/msi -Filter '*.msi' -File -ErrorAction Stop | Select-Object -First 1
+          Copy-Item $msi.FullName "artifacts/$($msi.Name)"
+
+          $lines = Get-ChildItem artifacts -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          }
+          $lines | Out-File -FilePath artifacts/SHA256SUMS.txt -Encoding ascii
+          Get-ChildItem artifacts | Format-Table Name, Length
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mirai-stream-windows-x64
+          path: artifacts/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## Mirai Stream ${{ github.ref_name }}
+
+            **Requirements:** Windows 10/11, a Telegram account, and VLC or mpv installed separately for video/audio playback.
+
+            Downloads are unsigned; Windows SmartScreen may warn — choose **More info → Run anyway** after checking the SHA-256 checksums in `SHA256SUMS.txt`.
+
+            See [CHANGELOG.md](https://github.com/redmoon0x/Mirai-Stream/blob/main/CHANGELOG.md) for what changed.
+          files: artifacts/*

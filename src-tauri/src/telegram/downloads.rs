@@ -100,7 +100,12 @@ impl TelegramClient {
             tokio::fs::remove_file(&part_path).await?;
             offset = 0;
         }
-        let mut output = tokio::fs::OpenOptions::new().create(true).write(true).open(&part_path).await?;
+        let mut output = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&part_path)
+            .await?;
         output.seek(std::io::SeekFrom::Start(offset as u64)).await?;
         const CHUNK_SIZE: i64 = 524_288;
         const PARALLEL_CHUNKS: i64 = 4;
@@ -141,6 +146,12 @@ impl TelegramClient {
             }
             let mut chunks = Vec::new();
             while let Some(result) = tasks.join_next().await {
+                if cancel.load(Ordering::Relaxed) {
+                    tasks.abort_all();
+                    output.flush().await.ok();
+                    // The .part file is kept so the download can resume later.
+                    return Err(AppError::Cancelled);
+                }
                 chunks.push(result.map_err(|e| AppError::Telegram(e.to_string()))??);
             }
             chunks.sort_by_key(|(chunk_offset, _)| *chunk_offset);

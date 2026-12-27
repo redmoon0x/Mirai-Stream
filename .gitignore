@@ -17,6 +17,14 @@ playwright-report/
 test-results/
 *.local
 
+# Local tooling / agent metadata
+.audit/
+.claude/
+
+# Package manager stray lockfiles (npm package-lock.json is canonical)
+pnpm-lock.yaml
+pnpm-workspace.yaml
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
@@ -44,8 +52,14 @@ Thumbs.db
 # Environment / secrets
 .env
 
-# Session files
+# Session / local database files
 src-tauri/.teledrive/
+*.session
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 
 # Temporary files
 nul

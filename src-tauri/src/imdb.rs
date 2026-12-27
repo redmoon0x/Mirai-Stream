@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::OnceLock,
+    time::Duration,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CastMember {
@@ -79,7 +83,126 @@ fn cinemeta_kind(kind: Option<&str>) -> &'static str {
     }
 }
 
-pub async fn get_movie_poster(query: &str) -> Result<Option<MovieDetails>, reqwest::Error> {
+const TITLE_STOPWORDS: [&str; 13] = [
+    "the", "a", "an", "of", "and", "in", "on", "for", "to", "with", "at", "by", "from",
+];
+
+fn title_tokens(value: &str) -> Vec<String> {
+    value
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty() && !TITLE_STOPWORDS.contains(token))
+        .map(str::to_string)
+        .collect()
+}
+
+fn kind_matches_hint(kind: Option<&str>, hint: Option<&str>) -> bool {
+    if !is_wanted_kind(kind) {
+        return false;
+    }
+    let Some(hint) = hint else {
+        return true;
+    };
+    let normalized_kind = kind.unwrap_or("").trim().to_ascii_lowercase();
+    match hint.trim().to_ascii_lowercase().as_str() {
+        "tv" | "series" => normalized_kind.starts_with("tv "),
+        "movie" | "film" => {
+            normalized_kind == "feature"
+                || normalized_kind == "tv movie"
+                || normalized_kind == "short"
+        }
+        _ => true,
+    }
+}
+
+/// A trailing 4-digit year in the query ("Dune 2021", "Movie (2010)") is
+/// treated as a year hint rather than a title token.
+fn split_trailing_year(query: &str, explicit: Option<i32>) -> (String, Option<i32>) {
+    let trimmed = query.trim();
+    if explicit.is_some() {
+        return (trimmed.to_string(), explicit);
+    }
+    let mut parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() > 1 {
+        if let Some(last) = parts.last().copied() {
+            let digits = last.trim_matches(|c: char| !c.is_ascii_digit());
+            if digits.len() == 4 {
+                if let Ok(year) = digits.parse::<i32>() {
+                    if (1900..=2099).contains(&year) {
+                        parts.pop();
+                        return (parts.join(" "), Some(year));
+                    }
+                }
+            }
+        }
+    }
+    (trimmed.to_string(), explicit)
+}
+
+/// Score how well a suggestion matches the query. Rejects unrelated titles so a
+/// noisy filename suffix cannot silently produce the wrong film's poster.
+fn candidate_score(query_tokens: &[String], item: &ImdbItem, year: Option<i32>) -> Option<i32> {
+    if query_tokens.is_empty() {
+        return None;
+    }
+    let candidate_tokens = title_tokens(&item.l);
+    if candidate_tokens.is_empty() {
+        return None;
+    }
+
+    let candidate_set: HashSet<&str> = candidate_tokens.iter().map(String::as_str).collect();
+    let matched = query_tokens
+        .iter()
+        .filter(|token| candidate_set.contains(token.as_str()))
+        .count();
+    let coverage = matched as f32 / query_tokens.len() as f32;
+    // One- and two-word queries are too generic to accept partial matches.
+    let min_coverage = if query_tokens.len() <= 2 { 1.0 } else { 0.7 };
+    if coverage < min_coverage {
+        return None;
+    }
+
+    if let (Some(wanted), Some(candidate_year)) = (year, item.y) {
+        if (candidate_year - wanted).abs() > 1 {
+            return None;
+        }
+    }
+
+    let extra = candidate_tokens.len().saturating_sub(matched) as i32;
+    let is_exact =
+        matched == query_tokens.len() && candidate_tokens.len() == query_tokens.len();
+    let mut score = (coverage * 100.0) as i32;
+    if is_exact {
+        score += 40;
+    }
+    score -= extra * 2;
+    if let (Some(wanted), Some(candidate_year)) = (year, item.y) {
+        score += if wanted == candidate_year { 30 } else { 10 };
+    }
+    Some(score)
+}
+
+fn pick_best_candidate(
+    items: Vec<ImdbItem>,
+    query: &str,
+    year: Option<i32>,
+    kind_hint: Option<&str>,
+) -> Option<ImdbItem> {
+    let query_tokens = title_tokens(query);
+    items
+        .into_iter()
+        .filter(|item| item.id.starts_with("tt") && kind_matches_hint(item.q.as_deref(), kind_hint))
+        .filter_map(|item| candidate_score(&query_tokens, &item, year).map(|score| (score, item)))
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, item)| item)
+}
+
+pub async fn get_movie_poster(
+    query: &str,
+    year: Option<i32>,
+    kind_hint: Option<&str>,
+) -> Result<Option<MovieDetails>, reqwest::Error> {
+    let (query, year) = split_trailing_year(query, year);
     let mut url = reqwest::Url::parse("https://v3.sg.media-imdb.com/suggestion/x/")
         .expect("IMDb suggestion base URL should be valid");
     let path_segment = format!("{}.json", query.trim());
@@ -90,11 +213,7 @@ pub async fn get_movie_poster(query: &str) -> Result<Option<MovieDetails>, reqwe
     let response = imdb_client().get(url).send().await?.error_for_status()?;
     let imdb_data: ImdbResponse = response.json().await?;
 
-    let best_match = imdb_data.d.into_iter().find(|item| {
-        item.id.starts_with("tt") && is_wanted_kind(item.q.as_deref())
-    });
-
-    let Some(m) = best_match else {
+    let Some(m) = pick_best_candidate(imdb_data.d, &query, year, kind_hint) else {
         return Ok(None);
     };
 
@@ -384,5 +503,64 @@ mod tests {
         apply_cinemeta(&mut details, meta);
 
         assert_eq!(details.plot, None);
+    }
+
+    fn suggestion(id: &str, title: &str, year: Option<i32>, kind: Option<&str>) -> ImdbItem {
+        ImdbItem {
+            id: id.to_string(),
+            l: title.to_string(),
+            s: None,
+            y: year,
+            i: None,
+            q: kind.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn noisy_query_suffix_does_not_win_over_the_real_title() {
+        let items = vec![
+            suggestion("tt0133093", "The Matrix", Some(1999), Some("feature")),
+            suggestion("tt9999999", "The Matrix Reloaded", Some(2003), Some("feature")),
+        ];
+        let picked = pick_best_candidate(items, "The Matrix", None, None).unwrap();
+        assert_eq!(picked.id, "tt0133093");
+    }
+
+    #[test]
+    fn unrelated_results_are_rejected() {
+        let items = vec![
+            suggestion("tt1111111", "Interception", None, Some("feature")),
+            suggestion("tt2222222", "Something Else Entirely", Some(2020), Some("feature")),
+        ];
+        assert!(pick_best_candidate(items, "Inception", None, None).is_none());
+    }
+
+    #[test]
+    fn year_hint_selects_between_remakes() {
+        let items = vec![
+            suggestion("tt0087182", "Dune", Some(1984), Some("feature")),
+            suggestion("tt1160419", "Dune", Some(2021), Some("feature")),
+        ];
+        let (query, year) = split_trailing_year("Dune 2021", None);
+        assert_eq!(year, Some(2021));
+        let picked = pick_best_candidate(items, &query, year, None).unwrap();
+        assert_eq!(picked.id, "tt1160419");
+
+        let items = vec![
+            suggestion("tt0087182", "Dune", Some(1984), Some("feature")),
+            suggestion("tt1160419", "Dune", Some(2021), Some("feature")),
+        ];
+        let picked = pick_best_candidate(items, "Dune", Some(1984), None).unwrap();
+        assert_eq!(picked.id, "tt0087182");
+    }
+
+    #[test]
+    fn kind_hint_filters_shows_from_films() {
+        let items = vec![
+            suggestion("tt0000001", "Dark", Some(2017), Some("TV series")),
+            suggestion("tt0000002", "The Dark Knight", Some(2008), Some("feature")),
+        ];
+        let picked = pick_best_candidate(items, "Dark", None, Some("tv")).unwrap();
+        assert_eq!(picked.id, "tt0000001");
     }
 }
