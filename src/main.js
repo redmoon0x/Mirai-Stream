@@ -17,6 +17,7 @@ let backendUrl = '';
 let mediaFiles = [];
 let isLoading = false;
 let backendToken = '';
+let postersEnabled = true;
 
 // ===========================================
 // OPTIMIZED MOVIE CACHE WITH TTL (L1 memory + L2 localStorage)
@@ -316,18 +317,14 @@ async function refreshDownloadsPanel() {
     const empty = document.getElementById('downloads-empty');
     if (!list) return;
 
-    let active = [];
-    try { active = await invoke('list_active_downloads') || []; } catch (error) { console.warn('Active downloads unavailable:', error); }
-
-    let done = [];
-    try { done = await refreshOfflineFiles() || []; } catch (error) { console.warn('Offline index unavailable:', error); }
-
-    if (active.length === 0 && done.length === 0) {
-        list.innerHTML = '';
-        if (empty) empty.style.display = 'block';
-        return;
-    }
-    if (empty) empty.style.display = 'none';
+    const [activeResult, offlineResult] = await Promise.allSettled([
+        invoke('list_active_downloads'), refreshOfflineFiles(),
+    ]);
+    const active = activeResult.value || [];
+    const done = offlineResult.value || [];
+    const unavailable = [activeResult, offlineResult].some(result => result.status === 'rejected');
+    empty.textContent = unavailable ? 'Some download information is unavailable.' : 'No active or saved downloads.';
+    empty.hidden = !unavailable && (active.length > 0 || done.length > 0);
 
     const activeRows = active.map(item => {
         const pct = item.total > 0 ? Math.min(100, Math.floor((item.downloaded / item.total) * 100)) : 0;
@@ -353,7 +350,7 @@ async function refreshDownloadsPanel() {
                 <span class="download-row__name">${escapeHtml(item.file_name)}</span>
                 <span class="download-row__meta">${formatBytes(item.file_size)} · saved offline</span>
             </div>
-            <span class="download-row__badge">✓</span>
+            <span class="download-row__badge" aria-hidden="true">✓</span>
         </div>`).join('');
 
     list.innerHTML = activeRows + doneRows;
@@ -423,6 +420,7 @@ const elements = {
     // Auth
     authScreen: document.getElementById('auth-screen'),
     mainScreen: document.getElementById('main-screen'),
+    workspaceHeader: document.getElementById('workspace-header'),
     statusIndicator: document.getElementById('status-indicator'),
     logoutBtn: document.getElementById('logout-btn'),
 
@@ -437,6 +435,7 @@ const elements = {
     codeInput: document.getElementById('code-input'),
     passwordInput: document.getElementById('password-input'),
     passwordHint: document.getElementById('password-hint'),
+    passwordVisibility: document.getElementById('password-visibility'),
     qrCode: document.getElementById('qr-code'),
     qrStatus: document.getElementById('qr-status'),
     qrCountdown: document.getElementById('qr-countdown'),
@@ -449,9 +448,7 @@ const elements = {
 
     // Buttons
     phoneBtn: document.getElementById('phone-btn'),
-    useQrBtn: document.getElementById('use-qr-btn'),
-    qrBtn: document.getElementById('qr-retry-btn'),
-    usePhoneBtn: document.getElementById('use-phone-btn'),
+    authMethodButtons: document.querySelectorAll('[data-auth-step]'),
     codeBtn: document.getElementById('code-btn'),
     passwordBtn: document.getElementById('password-btn'),
 
@@ -527,7 +524,10 @@ const elements = {
     settingsBtn: document.getElementById('settings-btn'),
     settingsUserAvatar: document.getElementById('settings-user-avatar'),
     settingsUserName: document.getElementById('settings-user-name'),
+    settingsUserLabel: document.getElementById('settings-user-label'),
+    signOutDialog: document.getElementById('sign-out-dialog'),
     themeToggleCheckbox: document.getElementById('theme-toggle-checkbox'),
+    posterToggleCheckbox: document.getElementById('poster-toggle-checkbox'),
     sidebarUserInitials: document.getElementById('sidebar-user-initials'),
     sidebarUser: document.getElementById('sidebar-user'),
 };
@@ -558,7 +558,8 @@ function handleAuthRequired(error) {
     stopLiveLibrarySync();
     stopHeroRotation();
     cleanupIntervals();
-    stopQrLogin();
+    if (elements.signOutDialog.open) elements.signOutDialog.close();
+    resetAccountDisplay();
     mediaFiles = [];
     activeSourceId = 'me';
     sourcesConfig = { version: 1, sources: [{ id: 'me', source_type: 'saved', name: 'Saved Messages', is_default: true }], active_source_id: 'me' };
@@ -705,19 +706,29 @@ function formatDuration(seconds) {
 }
 
 function showError(message) {
-    const target = elements.authScreen.style.display !== 'none'
-        ? elements.authError : document.getElementById('app-toast');
+    if (elements.authScreen.style.display !== 'none') {
+        elements.authError.textContent = errorMessage(message);
+        elements.authError.style.display = 'block';
+        return;
+    }
+    const target = document.getElementById('app-toast');
     clearTimeout(toastTimer);
     target.textContent = errorMessage(message);
     target.style.display = 'block';
     toastTimer = setTimeout(() => { target.style.display = 'none'; }, 6000);
 }
 
-function setLoading(loading) {
-    elements.authLoading.style.display = loading ? 'flex' : 'none';
-    elements.phoneBtn.disabled = loading;
-    elements.codeBtn.disabled = loading;
-    elements.passwordBtn.disabled = loading;
+function clearAuthError() {
+    elements.authError.style.display = 'none';
+    elements.authError.textContent = '';
+}
+
+function setAuthLoading(message = '') {
+    elements.authLoading.querySelector('span').textContent = message;
+    elements.authLoading.style.display = message ? 'flex' : 'none';
+    for (const button of [elements.phoneBtn, elements.codeBtn, elements.passwordBtn, ...elements.authMethodButtons]) {
+        button.disabled = Boolean(message);
+    }
 }
 
 function updateStatus(status, text) {
@@ -821,6 +832,7 @@ function releaseDialog(panel) {
 function initTheme() {
     const savedTheme = localStorage.getItem('mirai-theme') || 'dark';
     setTheme(savedTheme);
+    initPosterPreference();
 }
 
 function setTheme(theme) {
@@ -830,6 +842,37 @@ function setTheme(theme) {
     // Update settings checkbox if it exists
     if (elements.themeToggleCheckbox) {
         elements.themeToggleCheckbox.checked = (theme === 'dark');
+    }
+}
+
+const POSTER_PREF_KEY = 'mirai-posters';
+
+function initPosterPreference() {
+    const stored = localStorage.getItem(POSTER_PREF_KEY);
+    postersEnabled = stored !== 'off';
+    document.documentElement.setAttribute('data-posters', postersEnabled ? 'on' : 'off');
+    if (elements.posterToggleCheckbox) {
+        elements.posterToggleCheckbox.checked = postersEnabled;
+    }
+}
+
+function setPosterPreference(enabled) {
+    postersEnabled = !!enabled;
+    localStorage.setItem(POSTER_PREF_KEY, postersEnabled ? 'on' : 'off');
+    document.documentElement.setAttribute('data-posters', postersEnabled ? 'on' : 'off');
+    if (elements.posterToggleCheckbox) {
+        elements.posterToggleCheckbox.checked = postersEnabled;
+    }
+    if (!elements.authScreen || elements.authScreen.style.display !== 'none') return;
+    renderMovieGrid();
+    renderHeroBanner();
+    if (currentView === 'search') {
+        const raw = elements.searchInput?.value.trim() || '';
+        const query = raw.toLowerCase();
+        const files = query
+            ? mediaFiles.filter(file => extractMovieTitle(file.file_name).title.toLowerCase().includes(query) || file.file_name.toLowerCase().includes(query))
+            : mediaFiles;
+        renderSearchGrid(files, query ? `Results for "${raw}"` : 'In your library');
     }
 }
 
@@ -877,6 +920,7 @@ function navigateTo(view) {
     }
     if (view === 'sources') renderSourcesPage();
     if (view === 'settings') {
+        elements.settingsView.querySelector('h1').focus({ preventScroll: true });
         refreshDownloadsPanel();
         refreshStorageAnalytics();
     }
@@ -1460,6 +1504,7 @@ async function browseSourceMovies(sourceId, sourceName) {
                 limit: 50
             });
         }
+        (files || []).forEach(file => { file.sourceId = sourceId; });
 
         elements.sourceMoviesLoading.style.display = 'none';
 
@@ -1493,21 +1538,21 @@ async function browseSourceMovies(sourceId, sourceName) {
             const { title } = extractMovieTitle(file.file_name);
             const movieData = await searchMovieInfo(file.file_name);
             const posterUrl = getPosterUrl(movieData, file);
-            const thumbUrl = file?.has_thumb ?
-                buildBackendUrl(`/thumb/${file.message_id}`, { source: sourceId && sourceId !== 'me' ? sourceId : null })
+            const thumbUrl = file?.has_thumb && postersEnabled
+                ? buildBackendUrl(`/thumb/${file.message_id}`, { source: sourceId && sourceId !== 'me' ? sourceId : null })
                 : '';
 
             // Store thumb URL in data attribute for fallback
             card.dataset.thumbUrl = thumbUrl;
             card.innerHTML = `
+                <div class="movie-poster-card__placeholder">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                        <rect x="2" y="4" width="20" height="16" rx="2"/>
+                        <path d="M10 9l5 3-5 3V9z"/>
+                    </svg>
+                </div>
                 ${posterUrl ?
-                    `<img class="movie-poster-card__image" src="${escapeAttr(posterUrl)}" alt="${escapeAttr(title)}" loading="lazy"${posterFallbackAttrs(thumbUrl)}>` :
-                    `<div class="movie-poster-card__placeholder">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                            <rect x="2" y="4" width="20" height="16" rx="2"/>
-                            <path d="M10 9l5 3-5 3V9z"/>
-                        </svg>
-                    </div>`
+                    `<img class="movie-poster-card__image" src="${escapeAttr(posterUrl)}" alt="${escapeAttr(title)}" loading="lazy" decoding="async"${posterFallbackAttrs(thumbUrl)}>` : ''
                 }
                 <div class="movie-poster-card__overlay">
                     <span class="movie-poster-card__title">${escapeHtml(title)}</span>
@@ -1706,9 +1751,11 @@ async function renderHeroBanner() {
         }
 
         // Set backdrop image
-        const backdropUrl = movieData.Backdrop || getPosterUrl(movieData, featuredFile);
+        const backdropUrl = postersEnabled ? (movieData.Backdrop || getPosterUrl(movieData, featuredFile)) : null;
         if (backdropUrl && elements.heroBackdrop) {
             elements.heroBackdrop.style.backgroundImage = `url("${backdropUrl}")`;
+        } else if (elements.heroBackdrop) {
+            elements.heroBackdrop.style.backgroundImage = '';
         }
         // Set hero trailer video
         setHeroTrailer(movieData.TrailerStreams || []);
@@ -1787,7 +1834,7 @@ function stopHeroRotation() {
  */
 async function loadThumbPoster(file) {
     const thumb = elements.heroThumbnails.querySelector(`[data-message-id="${file.message_id}"]`);
-    if (!thumb) return;
+    if (!thumb || !postersEnabled) return;
 
     const movieData = await searchMovieInfo(file.file_name);
     const posterUrl = getPosterUrl(movieData, file);
@@ -1858,9 +1905,9 @@ async function selectHeroMovie(messageId, fileName) {
             ).join('');
         }
 
-        const backdropUrl = movieData.Backdrop || getPosterUrl(movieData, file);
+        const backdropUrl = postersEnabled ? (movieData.Backdrop || getPosterUrl(movieData, file)) : null;
         if (backdropUrl) {
-            elements.heroBackdrop.style.backgroundImage = `url(${backdropUrl})`;
+            elements.heroBackdrop.style.backgroundImage = `url("${backdropUrl}")`;
         }
         setHeroTrailer(movieData.TrailerStreams || []);
     }
@@ -1964,19 +2011,33 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
     const detailTitle = document.getElementById('detail-title');
     const detailMeta = document.getElementById('detail-meta');
     const detailPlot = document.getElementById('detail-plot');
+    const detailAbout = document.getElementById('detail-about');
+    const detailPanel = modal.querySelector('.detail-modal__panel');
+    const detailPoster = document.getElementById('detail-poster');
     const detailDirectorsRow = document.getElementById('detail-directors-row');
     const detailDirectors = document.getElementById('detail-directors');
     const detailCastSection = document.getElementById('detail-cast-section');
     const detailCastRow = document.getElementById('detail-cast-row');
+    const detailResumeBar = document.getElementById('detail-resume-bar');
+    const detailDownloadBtn = document.getElementById('detail-download-btn');
 
     const { title: extractedTitle } = extractMovieTitle(fileName);
     if (detailTitle) detailTitle.textContent = extractedTitle;
     if (detailMeta) detailMeta.innerHTML = '';
-    if (detailPlot) detailPlot.textContent = 'Loading...';
+    if (detailPlot) detailPlot.textContent = 'Loading…';
     if (detailDirectorsRow) detailDirectorsRow.style.display = 'none';
     if (detailCastSection) detailCastSection.style.display = 'none';
+    if (detailAbout) detailAbout.classList.remove('has-poster');
+    if (detailPanel) detailPanel.classList.remove('has-poster');
+    if (detailPoster) detailPoster.style.backgroundImage = '';
+    if (detailResumeBar) detailResumeBar.style.display = 'none';
     if (detailTrailer) { detailTrailer.removeAttribute('src'); detailTrailer.classList.remove('loaded'); }
     if (detailHeroImg) detailHeroImg.style.backgroundImage = '';
+    if (detailDownloadBtn) {
+        detailDownloadBtn.disabled = false;
+        detailDownloadBtn.classList.remove('is-offline');
+        detailDownloadBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Download`;
+    }
 
     modal.style.display = 'flex';
     document.body.style.overflow = 'hidden';
@@ -2004,11 +2065,22 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
 
     if (detailTitle) detailTitle.textContent = movieData?.Title || extractedTitle;
 
-    // Hero image (backdrop or poster)
-    const heroUrl = movieData?.Backdrop || movieData?.Poster || getPosterUrl(movieData, file);
+    // Hero backdrop
+    const heroUrl = postersEnabled
+        ? (movieData?.Backdrop || movieData?.Poster || getPosterUrl(movieData, file))
+        : null;
     if (heroUrl && detailHeroImg) {
         const safeHeroUrl = String(heroUrl).replace(/["\\\r\n]/g, ch => encodeURIComponent(ch));
         detailHeroImg.style.backgroundImage = `url("${safeHeroUrl}")`;
+    }
+
+    // Poster overlapping the hero
+    const posterUrl = getPosterUrl(movieData, file);
+    if (posterUrl && detailPoster && detailAbout) {
+        const safePoster = String(posterUrl).replace(/["\\\r\n]/g, ch => encodeURIComponent(ch));
+        detailPoster.style.backgroundImage = `url("${safePoster}")`;
+        detailAbout.classList.add('has-poster');
+        if (detailPanel) detailPanel.classList.add('has-poster');
     }
 
     // Trailer video
@@ -2029,11 +2101,15 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
     // Meta row
     if (detailMeta) {
         const parts = [];
-        if (movieData?.Year) parts.push(`<span>${escapeHtml(String(movieData.Year))}</span>`);
+        if (movieData?.Year) parts.push(`<span class="meta-chip">${escapeHtml(String(movieData.Year))}</span>`);
+        if (file?.duration) parts.push(`<span class="meta-chip">${escapeHtml(formatDuration(file.duration))}</span>`);
+        if (file?.file_size) parts.push(`<span class="meta-chip">${escapeHtml(formatBytes(file.file_size))}</span>`);
+        const quality = detectQuality(fileName, file?.height).join(' · ');
+        if (quality) parts.push(`<span class="meta-badge">${escapeHtml(quality)}</span>`);
         if (movieData?.imdbRating && movieData.imdbRating !== 'N/A')
-            parts.push(`<span class="meta-rating">⭐ ${escapeHtml(String(movieData.imdbRating))}</span>`);
+            parts.push(`<span class="meta-rating"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 3 2.8 5.7 6.3.9-4.6 4.4 1.1 6.3-5.6-3-5.6 3 1.1-6.3L3 9.6l6.2-.9Z"/></svg>${escapeHtml(String(movieData.imdbRating))}</span>`);
         if (movieData?.Genre)
-            movieData.Genre.split(',').slice(0, 3).forEach(g =>
+            movieData.Genre.split(',').slice(0, 4).forEach(g =>
                 parts.push(`<span class="meta-badge">${escapeHtml(g.trim())}</span>`)
             );
         detailMeta.innerHTML = parts.join('');
@@ -2050,18 +2126,32 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
 
     // Cast
     if (detailCastSection && detailCastRow && movieData?.FullCast?.length) {
-        detailCastRow.innerHTML = movieData.FullCast.slice(0, 12).map(actor => `
+        detailCastRow.innerHTML = movieData.FullCast.slice(0, 12).map(actor => {
+            const initials = (actor.name || '?')
+                .split(/\s+/).filter(Boolean).slice(0, 2)
+                .map(word => word.charAt(0)).join('').toUpperCase() || '?';
+            return `
             <div class="cast-card">
                 ${actor.headshot_url
                     ? `<img class="cast-card__img" src="${escapeAttr(actor.headshot_url)}" alt="${escapeAttr(actor.name)}" loading="lazy" data-fallback-hide="true">
-                       <div class="cast-card__placeholder" style="display:none;">${escapeHtml(actor.name.charAt(0))}</div>`
-                    : `<div class="cast-card__placeholder">${escapeHtml(actor.name.charAt(0))}</div>`
+                       <div class="cast-card__placeholder" style="display:none;">${escapeHtml(initials)}</div>`
+                    : `<div class="cast-card__placeholder">${escapeHtml(initials)}</div>`
                 }
                 <span class="cast-card__name">${escapeHtml(actor.name)}</span>
                 ${actor.role ? `<span class="cast-card__role">${escapeHtml(actor.role)}</span>` : ''}
-            </div>
-        `).join('');
+            </div>`;
+        }).join('');
         detailCastSection.style.display = 'block';
+    }
+
+    // Offline state on the download action
+    if (detailDownloadBtn) {
+        const offlineItem = offlineFiles.get(`${resumeSource}:${messageId}`);
+        if (offlineItem) {
+            detailDownloadBtn.disabled = true;
+            detailDownloadBtn.classList.add('is-offline');
+            detailDownloadBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><polyline points="20 6 9 17 4 12"/></svg> Saved offline`;
+        }
     }
 }
 
@@ -2069,15 +2159,31 @@ async function showDetailModal(messageId, fileName, sourceIdOverride = null) {
 function updateDetailResumeUI() {
     const playBtn = document.getElementById('detail-play-btn');
     const restartBtn = document.getElementById('detail-restart-btn');
+    const resumeBar = document.getElementById('detail-resume-bar');
+    const resumeFill = document.getElementById('detail-resume-fill');
+    const resumeLabel = document.getElementById('detail-resume-label');
     const secs = detailResume?.position_secs || 0;
 
     if (playBtn) {
-        const label = secs > 0 ? `Resume ${formatClock(secs)}` : 'Watch Now';
+        const label = secs > 0 ? `Resume ${formatClock(secs)}` : 'Play';
         playBtn.innerHTML = `
             <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><path d="M8 5v14l11-7z"/></svg>
             ${label}`;
     }
     if (restartBtn) restartBtn.style.display = secs > 0 ? 'inline-flex' : 'none';
+    if (resumeBar) resumeBar.style.display = secs > 0 ? 'flex' : 'none';
+    if (secs > 0 && detailResume) {
+        const total = Number(detailResume.duration || 0);
+        const pct = total > 0
+            ? Math.max(2, Math.min(100, (Number(detailResume.position_secs || 0) / total) * 100))
+            : Math.max(2, Math.min(100, (Number(detailResume.position_bytes || 0) / Number(detailResume.file_size || 1)) * 100));
+        if (resumeFill) resumeFill.style.width = `${pct.toFixed(1)}%`;
+        if (resumeLabel) {
+            resumeLabel.textContent = total > 0
+                ? `Resume at ${formatClock(secs)} · ${Math.round(pct)}% watched`
+                : `Resume at ${formatClock(secs)}`;
+        }
+    }
 }
 
 function closeDetailModal() {
@@ -2129,6 +2235,9 @@ function stopQrLogin() {
     }
     qrToken = null;
     qrExpiresAt = 0;
+    elements.qrCode.replaceChildren();
+    elements.qrCode.classList.remove('qr-code--expired');
+    elements.qrCountdown.textContent = '';
 }
 
 /**
@@ -2143,8 +2252,8 @@ function startQrCountdown() {
         if (!elements.qrCountdown) return;
         const left = Math.max(0, Math.round((qrExpiresAt - Date.now()) / 1000));
         elements.qrCountdown.textContent = left > 0
-            ? `Code refreshes in ${left}s`
-            : 'Code expired — generating a new one…';
+            ? `Refreshes in ${left}s`
+            : 'Code expired. Waiting for a new one…';
         elements.qrCode.classList.toggle('qr-code--expired', left === 0);
     };
 
@@ -2159,16 +2268,36 @@ async function refreshOfflineFiles() {
     return items;
 }
 
-async function refreshStorageAnalytics() {
-    let items = [];
-    try { items = await refreshOfflineFiles(); } catch (error) { console.warn('Offline index unavailable:', error); }
+function setSettingsFeedback(id, message, error = false) {
+    const status = document.getElementById(id);
+    status.textContent = message;
+    status.dataset.error = String(error);
+}
+
+async function refreshStorageAnalytics(announce = false) {
+    const refresh = document.getElementById('refresh-analytics-btn');
+    if (refresh.disabled) return;
+    refresh.disabled = true;
+    setSettingsFeedback('storage-status', announce ? 'Checking storage…' : '');
     const libraryBytes = mediaFiles.reduce((sum, file) => sum + Number(file.file_size || 0), 0);
-    const offlineBytes = items.reduce((sum, file) => sum + Number(file.file_size || 0), 0);
-    const set = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = value; };
+    const largestVideo = mediaFiles.reduce((max, file) => Math.max(max, Number(file.file_size || 0)), 0);
+    const set = (id, value) => { document.getElementById(id).textContent = value; };
     set('analytics-files', mediaFiles.length.toLocaleString());
     set('analytics-library-size', formatBytes(libraryBytes));
-    set('analytics-offline-files', items.length.toLocaleString());
-    set('analytics-offline-size', formatBytes(offlineBytes));
+    set('analytics-largest-file', largestVideo > 0 ? formatBytes(largestVideo) : '—');
+    try {
+        const items = await refreshOfflineFiles();
+        const offlineBytes = items.reduce((sum, file) => sum + Number(file.file_size || 0), 0);
+        set('analytics-offline-files', items.length.toLocaleString());
+        set('analytics-offline-size', formatBytes(offlineBytes));
+        if (announce) setSettingsFeedback('storage-status', 'Storage updated.');
+    } catch {
+        set('analytics-offline-files', '—');
+        set('analytics-offline-size', '—');
+        setSettingsFeedback('storage-status', 'Offline storage is unavailable. Try refreshing again.', true);
+    } finally {
+        refresh.disabled = false;
+    }
 }
 
 function exportSourcePack() {
@@ -2241,60 +2370,57 @@ async function stopLiveLibrarySync() {
     liveSyncUnlisten = null;
 }
 
-function showAuthStep(step) {
-    if (step !== 'qr') stopQrLogin();
-    elements.qrStep.style.display = 'none';
-    elements.phoneStep.style.display = 'none';
-    elements.codeStep.style.display = 'none';
-    elements.passwordStep.style.display = 'none';
-
-    switch (step) {
-        case 'qr':
-            elements.qrStep.style.display = 'block';
-            elements.authTitle.textContent = 'Scan with Telegram';
-            elements.authSubtitle.textContent = 'Approve this device from your phone';
-            updateStatus('connecting', 'Waiting for QR scan...');
-            break;
-        case 'phone':
-            elements.phoneStep.style.display = 'block';
-            elements.authTitle.textContent = 'Enter Phone Number';
-            elements.authSubtitle.textContent = 'Use your Telegram phone number with country code';
-            updateStatus('connecting', 'Authenticating...');
-            break;
-        case 'code':
-            elements.codeStep.style.display = 'block';
-            elements.authTitle.textContent = 'Verification Code';
-            elements.authSubtitle.textContent = 'Enter the code sent to your Telegram app';
-            break;
-        case 'password':
-            elements.passwordStep.style.display = 'block';
-            elements.authTitle.textContent = '2FA Password';
-            elements.authSubtitle.textContent = 'Enter your two-factor authentication password';
-            break;
-    }
+function setPasswordVisibility(visible) {
+    elements.passwordInput.type = visible ? 'text' : 'password';
+    elements.passwordVisibility.textContent = visible ? 'Hide password' : 'Show password';
+    elements.passwordVisibility.setAttribute('aria-pressed', String(visible));
 }
 
-async function beginQrLogin() {
+function showAuthStep(step, { focus = true, hint, scanned = false } = {}) {
     stopQrLogin();
-    const generation = qrLoginGeneration;
-    showAuthStep('qr');
-    elements.qrCode.innerHTML = '';
-    elements.qrCode.classList.remove('qr-code--expired');
-    if (elements.qrCountdown) elements.qrCountdown.textContent = '';
-    elements.qrStatus.textContent = 'Creating a secure QR code...';
-    qrFailures = 0;
-    setLoading(true);
+    clearAuthError();
+    elements.codeInput.value = '';
+    elements.passwordInput.value = '';
+    setPasswordVisibility(false);
+    elements.passwordHint.textContent = hint ? `Hint: ${hint}` : '';
+    elements.passwordHint.hidden = !hint;
 
-    const poll = async () => {
+    const steps = {
+        qr: [elements.qrStep, 'Scan with Telegram', 'Approve this device from your phone.', elements.authTitle],
+        phone: [elements.phoneStep, 'Use your phone number', 'Include the country code for your Telegram number.', elements.phoneInput],
+        code: [elements.codeStep, 'Enter your verification code', 'Check the Telegram app for your login code.', elements.codeInput],
+        password: [elements.passwordStep, 'Enter your password', scanned
+            ? 'QR scan approved. Enter your Telegram two-step verification password to finish.'
+            : 'Telegram requires your two-step verification password.', elements.passwordInput],
+    };
+    for (const [name, [section]] of Object.entries(steps)) section.hidden = name !== step;
+    const [, title, subtitle, target] = steps[step];
+    elements.authTitle.textContent = title;
+    elements.authSubtitle.textContent = subtitle;
+    updateStatus('connecting', step === 'qr' ? 'Waiting for QR scan…' : 'Signing in…');
+    if (focus) target.focus();
+}
+
+async function beginQrLogin({ focus = false, switchFromPhone = false, notice } = {}) {
+    elements.workspaceHeader.inert = true;
+    showAuthStep('qr', { focus });
+    if (notice) showError(notice);
+    const generation = qrLoginGeneration;
+    elements.qrStatus.textContent = 'Creating a QR code…';
+    qrFailures = 0;
+
+    const poll = async (switchMethod = false) => {
         if (generation !== qrLoginGeneration) return;
         try {
-            const result = await invoke('start_qr_login');
+            const result = await invoke('start_qr_login', { switchFromPhone: switchMethod });
             if (generation !== qrLoginGeneration) return;
-            setLoading(false);
 
             if (result.success && result.step === 'ready') {
-                stopQrLogin();
                 await onAuthReady();
+                return;
+            }
+            if (result.success && result.step === 'password') {
+                showAuthStep('password', { hint: result.error, scanned: true });
                 return;
             }
             if (!result.success) {
@@ -2303,10 +2429,8 @@ async function beginQrLogin() {
                 return;
             }
 
+            if (qrFailures) clearAuthError();
             qrFailures = 0;
-            // Telegram returns the same token until it expires, so only repaint
-            // when the code actually rotates — otherwise the QR flickers on
-            // every poll and any pending scan animation resets.
             const token = result.token || result.qr_svg;
             if (result.qr_svg && token !== qrToken) {
                 qrToken = token;
@@ -2314,100 +2438,66 @@ async function beginQrLogin() {
                 elements.qrCode.innerHTML = result.qr_svg;
                 elements.qrCode.classList.remove('qr-code--expired');
                 startQrCountdown();
-                elements.qrStatus.textContent = 'Waiting for you to scan and approve...';
             }
+            if (qrToken) elements.qrStatus.textContent = 'Waiting for you to scan and approve';
             qrLoginTimer = setTimeout(poll, QR_POLL_MS);
         } catch (error) {
             if (generation !== qrLoginGeneration) return;
-            setLoading(false);
             qrFailures++;
-            // Never abandon the loop on a transient error: a flood wait or a
-            // dropped connection used to strand the user on a stale QR with no
-            // way forward but restarting the app.
-            if (qrFailures >= QR_MAX_FAILURES) {
-                showError(errorMessage(error) || 'Connection error');
-                elements.qrStatus.textContent = 'Lost connection to Telegram. Try again or use your phone number.';
-                return;
-            }
-            elements.qrStatus.textContent = `Reconnecting to Telegram... (attempt ${qrFailures})`;
-            const delay = Math.min(QR_MAX_BACKOFF_MS, QR_POLL_MS * 2 ** (qrFailures - 1));
+            if (qrFailures === QR_MAX_FAILURES) showError(errorMessage(error) || 'Could not reach Telegram');
+            elements.qrStatus.textContent = qrFailures >= QR_MAX_FAILURES
+                ? 'Still trying to connect. You can also use your phone number.'
+                : 'Reconnecting to Telegram…';
+            const delay = Math.min(QR_MAX_BACKOFF_MS, QR_POLL_MS * 2 ** Math.min(qrFailures - 1, 4));
             qrLoginTimer = setTimeout(poll, delay);
         }
     };
-    await poll();
+    await poll(switchFromPhone);
 }
 
-async function submitPhoneNumber() {
-    const phone = elements.phoneInput.value.trim();
-    if (!phone) {
-        showError('Please enter your phone number');
+const authForms = [
+    { form: elements.phoneStep, input: elements.phoneInput, key: 'phone', command: 'send_phone', busy: 'Sending a code…', missing: 'Enter your phone number.' },
+    { form: elements.codeStep, input: elements.codeInput, key: 'code', command: 'send_code', busy: 'Verifying your code…', missing: 'Enter your verification code.' },
+    { form: elements.passwordStep, input: elements.passwordInput, key: 'password', command: 'send_password', busy: 'Checking your password…', missing: 'Enter your Telegram password.' },
+];
+
+async function submitAuthForm({ input, key, command, busy, missing }) {
+    if (elements.phoneBtn.disabled) return;
+    clearAuthError();
+    const value = key === 'password' ? input.value : input.value.trim();
+    if (!value) {
+        showError(missing);
+        input.focus();
         return;
     }
 
-    setLoading(true);
+    if (key === 'password') {
+        input.value = '';
+        setPasswordVisibility(false);
+    }
+    setAuthLoading(busy);
     try {
-        const result = await invoke('send_phone', { phone });
-        if (result.success) {
-            showAuthStep('code');
+        const result = await invoke(command, { [key]: value });
+        if (result.step === 'restart') {
+            beginQrLogin({ focus: true, notice: result.error });
+        } else if (!result.success) {
+            input.focus();
+            showError(result.error || 'Telegram could not complete sign-in. Try again.');
+        } else if (result.step === 'ready') {
+            await onAuthReady();
         } else {
-            showError(result.error || 'Failed to send phone number');
+            showAuthStep(result.step, { hint: result.error });
         }
     } catch (error) {
-        showError(errorMessage(error) || 'Connection error');
+        showError(errorMessage(error) || 'Could not reach Telegram. Try again.');
+        input.focus();
+    } finally {
+        setAuthLoading();
     }
-    setLoading(false);
-}
-
-async function submitAuthCode() {
-    const code = elements.codeInput.value.trim();
-    if (!code) {
-        showError('Please enter the verification code');
-        return;
-    }
-
-    setLoading(true);
-    try {
-        const result = await invoke('send_code', { code });
-        if (result.success) {
-            if (result.step === 'password') {
-                if (result.error) { // hint
-                    elements.passwordHint.textContent = `Hint: ${result.error}`;
-                }
-                showAuthStep('password');
-            } else {
-                onAuthReady();
-            }
-        } else {
-            showError(result.error || 'Invalid code');
-        }
-    } catch (error) {
-        showError(errorMessage(error) || 'Connection error');
-    }
-    setLoading(false);
-}
-
-async function submitPassword() {
-    const password = elements.passwordInput.value;
-    if (!password) {
-        showError('Please enter your password');
-        return;
-    }
-
-    setLoading(true);
-    try {
-        const result = await invoke('send_password', { password });
-        if (result.success) {
-            onAuthReady();
-        } else {
-            showError(result.error || 'Invalid password');
-        }
-    } catch (error) {
-        showError(errorMessage(error) || 'Connection error');
-    }
-    setLoading(false);
 }
 
 async function logout() {
+    elements.logoutBtn.disabled = true;
     try {
         // Tear down everything that would otherwise keep running behind the
         // auth screen: the Telegram push listener, the hero rotation timer and
@@ -2424,12 +2514,13 @@ async function logout() {
         if (elements.movieGrid) elements.movieGrid.innerHTML = '';
         if (elements.mainScreen) elements.mainScreen.style.display = 'none';
         if (elements.authScreen) elements.authScreen.style.display = 'block';
-        if (elements.logoutBtn) elements.logoutBtn.style.display = '';
-        beginQrLogin();
-        updateStatus('offline', 'Disconnected');
+        resetAccountDisplay();
+        beginQrLogin({ focus: true });
     } catch (error) {
-        console.error('Logout failed:', error);
-        showError(errorMessage(error) || 'Logout failed');
+        console.error('Sign-out failed:', error);
+        showError(errorMessage(error) || 'Could not sign out');
+    } finally {
+        elements.logoutBtn.disabled = false;
     }
 }
 
@@ -2477,6 +2568,7 @@ async function onAuthReady() {
         setTimeout(() => { appSkeleton.style.display = 'none'; appSkeleton.style.opacity = ''; }, 320);
     }
     elements.mainScreen.style.display = 'flex';
+    elements.workspaceHeader.inert = false;
     elements.statusIndicator.style.display = '';
     navigateTo('home');
 
@@ -2486,43 +2578,29 @@ async function onAuthReady() {
     loadUserProfile();
 }
 
+function renderAccount(user) {
+    const parts = [user?.first_name, user?.last_name].filter(Boolean);
+    const name = parts.join(' ') || user?.username || 'Telegram';
+    const initials = parts.length === 2
+        ? `${Array.from(parts[0])[0]}${Array.from(parts[1])[0]}`.toUpperCase()
+        : Array.from(name).slice(0, 2).join('').toUpperCase();
+    elements.sidebarUserInitials.textContent = initials;
+    document.getElementById('sidebar-user-name').textContent = name;
+    elements.settingsUserAvatar.textContent = initials;
+    elements.settingsUserName.textContent = name;
+    elements.settingsUserLabel.textContent = user?.username ? `@${user.username}` : 'Telegram account';
+}
+
+function resetAccountDisplay() {
+    elements.phoneInput.value = '';
+    renderAccount(null);
+    setSettingsFeedback('source-pack-status', '');
+}
+
 async function loadUserProfile() {
     try {
         const user = await invoke('get_user_me');
-        if (user) {
-            const username = user.username || user.first_name || 'User';
-            const firstName = user.first_name || username;
-            const lastName = user.last_name || '';
-
-            // Generate two-letter initials
-            let initials = '';
-            if (firstName && lastName) {
-                initials = (firstName.charAt(0) + lastName.charAt(0)).toUpperCase();
-            } else if (firstName) {
-                // Use first two letters of first name if no last name
-                initials = firstName.substring(0, 2).toUpperCase();
-            } else {
-                initials = 'US';
-            }
-
-            // Update sidebar avatar with two-letter initials
-            if (elements.sidebarUserInitials) {
-                elements.sidebarUserInitials.textContent = initials;
-            }
-
-            const sidebarName = document.getElementById('sidebar-user-name');
-            if (sidebarName) sidebarName.textContent = firstName + (lastName ? ' ' + lastName : '');
-
-            // Update settings page user info
-            if (elements.settingsUserAvatar) {
-                elements.settingsUserAvatar.textContent = initials;
-            }
-            if (elements.settingsUserName) {
-                elements.settingsUserName.textContent = firstName + (lastName ? ' ' + lastName : '');
-            }
-
-            console.log('User profile loaded:', username, 'Initials:', initials);
-        }
+        if (elements.authScreen.style.display === 'none') renderAccount(user);
     } catch (e) {
         console.error('Failed to load user profile:', e);
     }
@@ -3519,6 +3597,8 @@ async function searchSeriesInfo(showName) {
 }
 
 function getPosterUrl(movieData, file = null) {
+    if (!postersEnabled) return null;
+
     // Priority 1: Movie API poster
     if (movieData?.Poster && movieData.Poster !== 'N/A') {
         return movieData.Poster;
@@ -3538,6 +3618,7 @@ function getPosterUrl(movieData, file = null) {
  * Get Telegram thumbnail URL for a file (for fallback use)
  */
 function getTelegramThumbUrl(file) {
+    if (!postersEnabled) return null;
     if (file?.has_thumb) {
         return buildBackendUrl(`/thumb/${file.message_id}`, {
             source: file.sourceId && file.sourceId !== 'me' ? file.sourceId : null
@@ -3565,6 +3646,10 @@ function movieCardSelector(file) {
     return `.movie-card[data-message-id="${file.message_id}"][data-open-source-id="${source}"]`;
 }
 
+function movieRenderKey(data) {
+    return `${postersEnabled ? 'p1' : 'p0'}|${JSON.stringify(data || {})}`;
+}
+
 function applyMovieMetadata(file, data) {
     const cards = document.querySelectorAll(movieCardSelector(file));
     if (!cards.length) return;
@@ -3572,6 +3657,7 @@ function applyMovieMetadata(file, data) {
     const inner = movieCardContents(file, data);
     for (const card of cards) {
         card.dataset.omdb = JSON.stringify(data);
+        card.dataset.renderKey = movieRenderKey(data);
         card.setAttribute('aria-label', `View ${title}`);
         card.classList.remove('poster-error');
         card.innerHTML = inner;
@@ -3582,7 +3668,8 @@ function applySeriesMetadata(showKey, data) {
     const card = document.querySelector(`.series-card[data-show-name="${showKey}"]`);
     if (!card) return;
     card.dataset.omdb = JSON.stringify(data);
-    const poster = data?.Poster && data.Poster !== 'N/A' ? data.Poster : null;
+    const poster = postersEnabled && data?.Poster && data.Poster !== 'N/A' ? data.Poster : '';
+    card.dataset.posterKey = poster;
     if (!poster) return;
     const artwork = card.querySelector('.series-card__artwork');
     if (!artwork) return;
@@ -3592,9 +3679,8 @@ function applySeriesMetadata(showKey, data) {
         img.className = 'series-card__poster';
         img.alt = data?.Title || card.querySelector('.series-card__title')?.textContent || '';
         img.loading = 'lazy';
-        const placeholder = artwork.querySelector('.series-card__placeholder');
-        if (placeholder) placeholder.replaceWith(img);
-        else artwork.prepend(img);
+        img.decoding = 'async';
+        artwork.appendChild(img);
     }
     if (img.getAttribute('src') !== poster) {
         img.dataset.fallbackUsed = '';
@@ -3720,9 +3806,12 @@ async function renderMovieGrid() {
         for (const show of series.values()) {
             const key = `series:${show.nameKey}`;
             const latestId = Math.max(...[...show.seasons.values()].flat().map(file => file.message_id));
+            const seriesData = getCachedSeriesInfo(show.name);
+            const posterKey = postersEnabled && seriesData?.Poster && seriesData.Poster !== 'N/A' ? seriesData.Poster : '';
             let node = existingNodes.get(key);
-            if (!node) {
-                node = makeNode(renderSeriesCard(show, getCachedSeriesInfo(show.name)));
+            if (!node || (node.dataset.posterKey || '') !== posterKey) {
+                node = makeNode(renderSeriesCard(show, seriesData));
+                if (node) node.dataset.posterKey = posterKey;
             } else {
                 node.dataset.added = String(latestId);
                 const meta = node.querySelector('.series-card__meta');
@@ -3735,8 +3824,12 @@ async function renderMovieGrid() {
 
         for (const file of movies) {
             const key = `movie:${file.sourceId || 'me'}:${file.message_id}`;
+            const data = getCachedMovieInfo(file.file_name);
+            const renderKey = movieRenderKey(data);
             let node = existingNodes.get(key);
-            if (!node) node = makeNode(renderMovieCardHTML(file, getCachedMovieInfo(file.file_name)));
+            if (!node || (node.dataset.renderKey || '') !== renderKey) {
+                node = makeNode(renderMovieCardHTML(file, data));
+            }
             if (node) desired.push(node);
         }
 
@@ -3788,25 +3881,24 @@ async function renderSearchGrid(files, sectionTitle = 'In your library') {
  */
 function renderSeriesCard(show, movieData = undefined) {
     const data = movieData === undefined ? getCachedSeriesInfo(show.name) : movieData;
-    const posterUrl = data?.Poster && data.Poster !== 'N/A'
+    const posterUrl = postersEnabled && data?.Poster && data.Poster !== 'N/A'
         ? data.Poster
         : null;
 
     const totalSeasons = show.totalSeasons;
     const totalEpisodes = show.totalEpisodes;
+    const posterKey = postersEnabled && data?.Poster && data.Poster !== 'N/A' ? data.Poster : '';
     return `
-        <div class="series-card" role="button" tabindex="0" aria-label="Browse ${escapeAttr(show.name)} episodes" data-card-key="series:${escapeAttr(show.nameKey)}" data-added="${Math.max(...[...show.seasons.values()].flat().map(file => file.message_id))}" data-show-name="${escapeAttr(show.nameKey)}">
+        <div class="series-card" role="button" tabindex="0" aria-label="Browse ${escapeAttr(show.name)} episodes" data-card-key="series:${escapeAttr(show.nameKey)}" data-poster-key="${escapeAttr(posterKey)}" data-added="${Math.max(...[...show.seasons.values()].flat().map(file => file.message_id))}" data-show-name="${escapeAttr(show.nameKey)}">
             <div class="series-card__artwork">
-            ${posterUrl ?
-            `<img class="series-card__poster" src="${escapeAttr(posterUrl)}" alt="${escapeAttr(show.name)}" loading="lazy">` :
-            `<div class="series-card__placeholder">
+                <div class="series-card__placeholder" aria-hidden="true">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                         <rect x="2" y="4" width="20" height="16" rx="2"/>
                         <path d="M2 8h20M2 12h20M7 4v16"/>
                     </svg>
-                </div>`
-        }
-            <div class="series-card__badge">SERIES</div>
+                </div>
+                ${posterUrl ? `<img class="series-card__poster" src="${escapeAttr(posterUrl)}" alt="${escapeAttr(show.name)}" loading="lazy" decoding="async">` : ''}
+                <div class="series-card__badge">SERIES</div>
             </div>
             <div class="series-card__info">
                 <h3 class="series-card__title">${escapeHtml(show.name)}</h3>
@@ -3932,9 +4024,13 @@ function movieCardContents(file, movieData) {
     const duration = movieData?.Runtime || formatDuration(file.duration);
     return `
         <div class="movie-card__artwork">
+            <div class="movie-card__placeholder" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4m-4 6h4m10-6h4m-4 6h4"/></svg>
+                <span class="movie-card__placeholder-title">${escapeHtml(title)}</span>
+            </div>
             ${posterUrl
                 ? `<img class="movie-card__poster" src="${escapeAttr(posterUrl)}" alt="${escapeAttr(title)}" loading="lazy" decoding="async"${posterFallbackAttrs(getTelegramThumbUrl(file))}>`
-                : `<div class="movie-card__placeholder"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4m-4 6h4m10-6h4m-4 6h4"/></svg></div>`}
+                : ''}
             <div class="movie-card__play-overlay" aria-hidden="true"><div class="movie-card__play-icon"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></div></div>
             ${resumeProgressHTML(file)}
             <button type="button" class="movie-card__download-btn" title="Download" aria-label="Download ${escapeAttr(title)}" data-download="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" width="14" height="14"><path d="M5 16v4h14v-4M12 3v12m-4-4 4 4 4-4"/></svg></button>
@@ -3954,6 +4050,7 @@ function renderMovieCardHTML(file, movieData) {
     const title = data?.Title || extractMovieTitle(file.file_name).title;
     return `<div class="movie-card" role="button" tabindex="0" aria-label="View ${escapeAttr(title)}"
         data-card-key="movie:${escapeAttr((file.sourceId || 'me') + ':' + file.message_id)}"
+        data-render-key="${escapeAttr(movieRenderKey(data))}"
         data-message-id="${file.message_id}"
         data-added="${file.message_id}"
         data-file-name="${escapeAttr(file.file_name)}"
@@ -3988,24 +4085,32 @@ function setupEventListeners() {
         button.addEventListener('click', () => openRepoLink(button.dataset.repoLink));
     });
 
-    // Auth buttons
-    elements.phoneBtn.addEventListener('click', submitPhoneNumber);
-    elements.useQrBtn.addEventListener('click', beginQrLogin);
-    elements.qrBtn.addEventListener('click', beginQrLogin);
-    elements.usePhoneBtn.addEventListener('click', () => showAuthStep('phone'));
-    elements.codeBtn.addEventListener('click', submitAuthCode);
-    elements.passwordBtn.addEventListener('click', submitPassword);
-    elements.logoutBtn.addEventListener('click', logout);
-
-    // Enter key handling
-    elements.phoneInput.addEventListener('keypress', (e) => {
-        if (e.key === 'Enter') submitPhoneNumber();
+    for (const authForm of authForms) {
+        authForm.form.addEventListener('submit', event => {
+            event.preventDefault();
+            submitAuthForm(authForm);
+        });
+        authForm.input.addEventListener('input', clearAuthError);
+    }
+    for (const button of elements.authMethodButtons) {
+        button.addEventListener('click', () => {
+            if (button.dataset.authStep === 'qr') {
+                beginQrLogin({ focus: true, switchFromPhone: !elements.phoneStep.hidden });
+            } else {
+                showAuthStep(button.dataset.authStep);
+            }
+        });
+    }
+    elements.passwordVisibility.addEventListener('click', () => {
+        setPasswordVisibility(elements.passwordInput.type === 'password');
     });
-    elements.codeInput.addEventListener('keypress', (e) => {
-        if (e.key === 'Enter') submitAuthCode();
+    const { signOutDialog } = elements;
+    elements.logoutBtn.addEventListener('click', () => {
+        signOutDialog.returnValue = '';
+        signOutDialog.showModal();
     });
-    elements.passwordInput.addEventListener('keypress', (e) => {
-        if (e.key === 'Enter') submitPassword();
+    signOutDialog.addEventListener('close', () => {
+        if (signOutDialog.returnValue === 'sign-out') logout();
     });
 
     // Cards share one delegated click handler, including download actions.
@@ -4117,20 +4222,30 @@ function setupEventListeners() {
         }
     });
 
-    document.getElementById('refresh-analytics-btn')?.addEventListener('click', refreshStorageAnalytics);
-    document.getElementById('export-sources-btn')?.addEventListener('click', exportSourcePack);
+    document.getElementById('refresh-analytics-btn').addEventListener('click', () => refreshStorageAnalytics(true));
+    document.getElementById('export-sources-btn').addEventListener('click', () => {
+        exportSourcePack();
+        setSettingsFeedback('source-pack-status', 'Source pack download started.');
+    });
     const importInput = document.getElementById('import-sources-input');
-    document.getElementById('import-sources-btn')?.addEventListener('click', () => importInput?.click());
-    importInput?.addEventListener('change', async () => {
+    const importButton = document.getElementById('import-sources-btn');
+    importButton.addEventListener('click', () => importInput.click());
+    importInput.addEventListener('change', async () => {
         const file = importInput.files?.[0];
         if (!file) return;
+        importButton.disabled = true;
+        setSettingsFeedback('source-pack-status', 'Checking sources in the pack…');
         try {
             const added = await importSourcePack(file);
-            if (!added) showError('No new accessible sources were found in this pack');
+            setSettingsFeedback('source-pack-status', added
+                ? `Imported ${added} ${added === 1 ? 'source' : 'sources'}.`
+                : 'No new accessible sources in this pack.');
+            if (added) refreshStorageAnalytics();
         } catch (error) {
-            showError(errorMessage(error));
+            setSettingsFeedback('source-pack-status', errorMessage(error), true);
         } finally {
             importInput.value = '';
+            importButton.disabled = false;
         }
     });
 
@@ -4242,6 +4357,10 @@ function setupEventListeners() {
     elements.themeToggleCheckbox?.addEventListener('change', (e) => {
         const newTheme = e.target.checked ? 'dark' : 'light';
         setTheme(newTheme);
+    });
+
+    elements.posterToggleCheckbox?.addEventListener('change', (e) => {
+        setPosterPreference(e.target.checked);
     });
 
     // Settings button in sidebar

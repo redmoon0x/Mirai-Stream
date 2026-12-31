@@ -221,6 +221,11 @@ impl TelegramClient {
         self.conn.clear();
     }
 
+    /// Start the update stream once the session has been authorized.
+    pub(crate) fn start_updates(&self) {
+        self.conn.start_updates_if_idle();
+    }
+
     pub async fn init(&self) -> Result<(), AppError> {
         let (api_id, _) = Self::api_credentials()?;
         self.conn.init(api_id).await
@@ -237,15 +242,6 @@ impl TelegramClient {
     /// Check if client has been initialized (connected to Telegram)
     pub async fn is_initialized(&self) -> bool {
         self.conn.is_initialized()
-    }
-
-    /// Get current user info (public API, returns username string)
-    pub async fn get_me(&self) -> Result<String, AppError> {
-        let user = self.get_cached_user().await?;
-        Ok(user
-            .username()
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| "Unknown".to_string()))
     }
 
     /// Get cached User object, fetching only if not cached

@@ -6,6 +6,16 @@ All notable changes to Mirai Stream are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-31
+
+### Changed
+- Redesigned Telegram sign-in and settings for desktop and compact windows.
+- Grouped account, appearance, storage, downloads, and source packs in settings. Sign-out now asks for confirmation.
+- Added a setting to hide poster artwork and made file details easier to scan.
+
+### Fixed
+- QR sign-in now asks for your Telegram two-step verification password after approval. You can retry a mistyped password without rescanning. When the sign-in expires, the app shows a fresh QR code.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added
@@ -59,5 +69,6 @@ All notable changes to Mirai Stream are documented here. The format follows
 
 - Previous Windows release.
 
-[Unreleased]: https://github.com/redmoon0x/Mirai-Stream/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/redmoon0x/Mirai-Stream/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/redmoon0x/Mirai-Stream/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/redmoon0x/Mirai-Stream/releases/tag/v0.3.0

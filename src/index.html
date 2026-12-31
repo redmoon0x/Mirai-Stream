@@ -19,7 +19,7 @@
 <body>
   <div id="app">
     <!-- Header -->
-    <header class="header">
+    <header id="workspace-header" class="header" inert>
       <div class="header-left header-breadcrumb">
         <span class="header-workspace">Workspace</span>
         <span class="header-slash" aria-hidden="true">/</span>
@@ -35,97 +35,97 @@
     </header>
 
     <!-- Auth Screen -->
-    <section id="auth-screen" class="screen">
+    <section id="auth-screen" class="screen" aria-labelledby="auth-title">
       <div class="auth-container">
-        <aside class="auth-intro">
-          <div class="auth-wordmark"><img src="logo.png" alt="" width="32" height="32"><span>mirai<span class="wordmark-dot">.</span></span></div>
-          <div class="auth-intro__body">
-            <span class="eyebrow">Your private media drive</span>
-            <h1>Your files.<br>Your private library.</h1>
-            <p>The videos and audio you keep in your own Telegram account, organized in one place.</p>
-            <div class="auth-library-art" aria-hidden="true">
-              <div class="auth-film"><span>01 / THE COLLECTION</span><svg viewBox="0 0 120 140" fill="none"><circle cx="60" cy="70" r="38"/><circle cx="60" cy="70" r="25"/><path d="m52 55 24 15-24 15Z"/></svg><strong>Press play.</strong></div>
-              <div class="auth-film auth-film--back"><span>02 / ORIGINAL QUALITY</span><div class="auth-film__lines"></div><strong>No compromises.</strong></div>
-            </div>
+        <header class="auth-header">
+          <img src="logo.png" alt="" class="auth-logo">
+          <span class="auth-brand">Mirai Stream</span>
+        </header>
+        <aside class="auth-intro" aria-label="About Mirai Stream">
+          <div class="auth-intro__art" aria-hidden="true">
+            <svg viewBox="0 0 360 230" fill="none">
+              <rect x="32" y="58" width="253" height="150" rx="15"/>
+              <rect x="50" y="40" width="253" height="150" rx="15"/>
+              <rect x="68" y="22" width="253" height="150" rx="15"/>
+              <path d="M69 56h251M69 139h251M87 39h24m14 0h12m145 0h21M87 155h44m155 0h17"/>
+              <circle cx="195" cy="98" r="25"/><path d="m190 88 15 10-15 10V88Z" fill="currentColor" stroke="none"/>
+            </svg>
           </div>
-          <p class="auth-intro__footer"><span class="connection-dot"></span>Private by design. Direct to Telegram.</p>
+          <div class="auth-intro__copy">
+            <span class="eyebrow">Your private media library</span>
+            <p>A place for your Telegram media.</p>
+            <small>Browse videos from Saved Messages, groups, and channels in one library.</small>
+          </div>
         </aside>
         <div class="auth-card">
-          <!-- Logo and Branding -->
-          <div class="auth-header">
-            <img src="logo.png" alt="Mirai Stream" class="auth-logo">
-            <h1 class="auth-brand">Mirai Stream</h1>
-            <p class="auth-tagline">Your private media library</p>
-          </div>
+          <span class="eyebrow">Telegram sign-in</span>
+          <h1 id="auth-title" tabindex="-1">Scan with Telegram</h1>
+          <p id="auth-subtitle">Approve this device from your phone.</p>
 
-          <div class="auth-divider"></div>
-
-          <h2 id="auth-title">Scan with Telegram</h2>
-          <p id="auth-subtitle">Approve this device from your phone</p>
-
-          <!-- QR Step -->
           <div id="qr-step" class="auth-step">
-            <div id="qr-code" class="qr-code" role="img" aria-label="Telegram login QR code"></div>
-            <ol class="qr-instructions">
-              <li>Open Telegram on your phone</li>
-              <li>Go to Settings &gt; Devices</li>
-              <li>Tap Link Desktop Device and scan</li>
-            </ol>
-            <p id="qr-status" class="qr-status" role="status">Waiting for scan...</p>
+            <div class="qr-frame">
+              <div id="qr-code" class="qr-code" role="img" aria-label="Telegram login QR code"></div>
+            </div>
+            <p id="qr-status" class="qr-status" role="status">Creating a QR code…</p>
             <p id="qr-countdown" class="qr-countdown"></p>
-            <button id="qr-retry-btn" class="btn btn-secondary btn-auth" type="button">Refresh QR code</button>
-            <button id="use-phone-btn" class="btn btn-secondary btn-auth" type="button">Use phone number instead</button>
-          </div>
-
-          <!-- Phone Step -->
-          <div id="phone-step" class="auth-step" style="display: none;">
-            <div class="form-group">
-              <label for="phone-input">Phone Number</label>
-              <input type="tel" id="phone-input" placeholder="+1 234 567 8900" autocomplete="off">
+            <ol class="qr-instructions">
+              <li><span>Open <strong>Telegram</strong> on your phone.</span></li>
+              <li><span>Go to <strong>Settings → Devices → Link Desktop Device</strong>.</span></li>
+              <li><span>Scan the code and confirm on your phone.</span></li>
+            </ol>
+            <div class="auth-actions auth-actions--split">
+              <button id="use-phone-btn" class="btn btn-secondary btn-auth" type="button" data-auth-step="phone">Use phone number</button>
+              <button class="auth-text-btn" type="button" data-auth-step="qr">Reload QR</button>
             </div>
-            <button id="phone-btn" class="btn btn-primary btn-auth">Send Code</button>
-            <button id="use-qr-btn" class="btn btn-secondary btn-auth" type="button">Log in with QR code</button>
           </div>
 
-          <!-- Code Step -->
-          <div id="code-step" class="auth-step" style="display: none;">
+          <form id="phone-step" class="auth-step" hidden novalidate>
             <div class="form-group">
-              <label for="code-input">Verification Code</label>
-              <input type="text" id="code-input" placeholder="12345" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
+              <label for="phone-input">Phone number</label>
+              <input type="tel" id="phone-input" placeholder="+1 234 567 8900" autocomplete="tel" required>
             </div>
-            <button id="code-btn" class="btn btn-primary btn-auth">Verify</button>
-          </div>
+            <div class="auth-actions">
+              <button id="phone-btn" class="btn btn-primary btn-auth" type="submit">Send code</button>
+              <button class="auth-text-btn" type="button" data-auth-step="qr">Back to QR code</button>
+            </div>
+          </form>
 
-          <!-- Password Step (2FA) -->
-          <div id="password-step" class="auth-step" style="display: none;">
+          <form id="code-step" class="auth-step" hidden novalidate>
             <div class="form-group">
-              <label for="password-input">2FA Password</label>
-              <input type="password" id="password-input" placeholder="Your password" autocomplete="off">
-              <p id="password-hint" class="hint"></p>
+              <label for="code-input">Verification code</label>
+              <input type="text" id="code-input" placeholder="12345" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
             </div>
-            <button id="password-btn" class="btn btn-primary btn-auth">Submit</button>
-          </div>
+            <div class="auth-actions">
+              <button id="code-btn" class="btn btn-primary btn-auth" type="submit">Verify code</button>
+              <button class="auth-text-btn" type="button" data-auth-step="phone">Change phone number</button>
+            </div>
+          </form>
 
-          <div class="auth-demo">
-            <button id="try-demo-btn" class="btn btn-secondary btn-auth" type="button">Try the live demo</button>
-            <p class="hint">No Telegram account needed — opens the browser demo.</p>
-          </div>
+          <form id="password-step" class="auth-step" hidden novalidate>
+            <div class="form-group">
+              <label for="password-input">Telegram two-step verification password</label>
+              <div class="auth-password-field">
+                <input type="password" id="password-input" autocomplete="current-password" aria-describedby="password-hint" required>
+                <button id="password-visibility" class="auth-text-btn" type="button" aria-controls="password-input" aria-pressed="false">Show password</button>
+              </div>
+              <p id="password-hint" class="hint" hidden></p>
+            </div>
+            <div class="auth-actions">
+              <button id="password-btn" class="btn btn-primary btn-auth" type="submit">Sign in</button>
+              <button class="auth-text-btn" type="button" data-auth-step="phone">Use phone number instead</button>
+            </div>
+          </form>
 
           <div id="auth-error" class="error-message" style="display: none;" role="alert"></div>
-          <div id="auth-loading" class="loading" style="display: none;">
-            <div class="spinner"></div>
-            <span>Please wait...</span>
+          <div id="auth-loading" class="auth-loading" style="display: none;" role="status">
+            <div class="spinner" aria-hidden="true"></div>
+            <span></span>
           </div>
 
-          <!-- Footer info -->
-          <p class="auth-requirement">Playback uses VLC or mpv, installed separately.</p>
-          <p class="auth-footer">
-            <svg viewBox="0 0 24 24" fill="currentColor" width="14" height="14">
-              <path
-                d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z" />
-            </svg>
-            Secure connection via Telegram MTProto
-          </p>
+          <div class="auth-footer">
+            <span>Connects directly to Telegram</span>
+            <button id="try-demo-btn" class="auth-text-btn" type="button">Try the live demo</button>
+          </div>
         </div>
       </div>
     </section>
@@ -426,93 +426,126 @@
         <!-- Settings View (hidden by default) -->
         <div id="settings-view" class="settings-page" style="display: none;">
           <div class="settings-page__content">
-            <span class="eyebrow">Make yourself at home</span>
-            <h1 class="settings-page__title">Settings</h1>
-            <p class="page-description">Your account, library, and how you use your media drive.</p>
+            <header class="settings-heading">
+              <span class="eyebrow">Workspace preferences</span>
+              <h1 class="settings-page__title" tabindex="-1">Settings</h1>
+              <p class="page-description">Manage your Telegram account, library, and app preferences.</p>
+            </header>
 
-            <!-- User Profile Section -->
-            <div class="settings-section">
-              <div class="settings-user-card">
-                <div class="settings-user-avatar" id="settings-user-avatar"></div>
-                <div class="settings-user-info">
-                  <span class="settings-user-name" id="settings-user-name">User</span>
-                  <span class="settings-user-label">Telegram Account</span>
+            <div class="settings-grid">
+              <section class="settings-section settings-section--wide" aria-labelledby="settings-account-title">
+                <h2 class="settings-section__title" id="settings-account-title">Account</h2>
+                <div class="settings-account">
+                  <div class="settings-user-card">
+                    <div class="settings-user-avatar" id="settings-user-avatar" aria-hidden="true">T</div>
+                    <div class="settings-user-info">
+                      <span class="settings-user-name" id="settings-user-name">Telegram</span>
+                      <span class="settings-user-label" id="settings-user-label">Telegram account</span>
+                    </div>
+                  </div>
+                  <button id="logout-btn" class="settings-logout-btn" type="button">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" width="17" height="17" aria-hidden="true">
+                      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5m5 5H9"/>
+                    </svg>
+                    Sign out
+                  </button>
                 </div>
-              </div>
-            </div>
+              </section>
 
-            <!-- Appearance Section -->
-            <div class="settings-section">
-              <h2 class="settings-section__title">Appearance</h2>
-              <div class="settings-option" id="theme-toggle-option">
-                <div class="settings-option__info">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
-                    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-                  </svg>
-                  <span>Dark Mode</span>
-                </div>
-                <label class="toggle-switch">
-                  <input type="checkbox" id="theme-toggle-checkbox" aria-label="Dark mode">
-                  <span class="toggle-slider"></span>
+              <section class="settings-section" aria-labelledby="settings-appearance-title">
+                <h2 class="settings-section__title" id="settings-appearance-title">Appearance</h2>
+                <label class="settings-option">
+                  <span class="settings-option__info">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+                    </svg>
+                    <span class="settings-option__text">
+                      <span id="settings-theme-label">Dark mode</span>
+                      <small id="settings-theme-desc">Use a dark interface across the app.</small>
+                    </span>
+                  </span>
+                  <span class="toggle-switch">
+                    <input type="checkbox" id="theme-toggle-checkbox" aria-labelledby="settings-theme-label" aria-describedby="settings-theme-desc">
+                    <span class="toggle-slider" aria-hidden="true"></span>
+                  </span>
                 </label>
-              </div>
+                <label class="settings-option">
+                  <span class="settings-option__info">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5-11 11"/>
+                    </svg>
+                    <span class="settings-option__text">
+                      <span id="settings-poster-label">Movie and show posters</span>
+                      <small id="settings-poster-desc">Show artwork when it is available.</small>
+                    </span>
+                  </span>
+                  <span class="toggle-switch">
+                    <input type="checkbox" id="poster-toggle-checkbox" aria-labelledby="settings-poster-label" aria-describedby="settings-poster-desc">
+                    <span class="toggle-slider" aria-hidden="true"></span>
+                  </span>
+                </label>
+              </section>
+
+              <section class="settings-section" aria-labelledby="settings-sources-title">
+                <h2 class="settings-section__title" id="settings-sources-title">Source packs</h2>
+                <p class="settings-help">Share a list of your Telegram sources. Packs do not include media, passwords, or your session. Recipients need their own access to each source.</p>
+                <div class="settings-actions">
+                  <button id="export-sources-btn" class="settings-action-btn" type="button">Export pack</button>
+                  <button id="import-sources-btn" class="settings-action-btn" type="button">Import pack</button>
+                  <input id="import-sources-input" type="file" accept=".mirai-sources.json,application/json" hidden>
+                </div>
+                <p id="source-pack-status" class="settings-feedback" role="status"></p>
+              </section>
+
+              <section class="settings-section settings-section--wide" aria-labelledby="settings-storage-title">
+                <div class="settings-section__header">
+                  <div>
+                    <h2 class="settings-section__title" id="settings-storage-title">Library &amp; storage</h2>
+                    <p class="settings-help">Files indexed from Telegram and copies saved on this device.</p>
+                  </div>
+                  <button id="refresh-analytics-btn" class="settings-action-btn" type="button">Refresh storage</button>
+                </div>
+                <dl id="storage-analytics" class="storage-analytics">
+                  <div><dt>Library files</dt><dd id="analytics-files">—</dd></div>
+                  <div><dt>Library size</dt><dd id="analytics-library-size">—</dd></div>
+                  <div><dt>Largest video</dt><dd id="analytics-largest-file">—</dd></div>
+                  <div><dt>Offline files</dt><dd id="analytics-offline-files">—</dd></div>
+                  <div><dt>Offline storage</dt><dd id="analytics-offline-size">—</dd></div>
+                </dl>
+                <p id="storage-status" class="settings-feedback" role="status"></p>
+              </section>
+
+              <section class="settings-section" aria-labelledby="settings-downloads-title">
+                <h2 class="settings-section__title" id="settings-downloads-title">Downloads</h2>
+                <p class="settings-help">Active downloads and files you can watch offline.</p>
+                <div id="downloads-list" class="downloads-list"></div>
+                <p id="downloads-empty" class="settings-empty" role="status">Checking downloads…</p>
+              </section>
+
+              <section class="settings-section" aria-labelledby="settings-about-title">
+                <h2 class="settings-section__title" id="settings-about-title">About Mirai Stream</h2>
+                <p class="settings-help">An open-source media library, independent of Telegram. To play a video, install VLC or mpv.</p>
+                <div class="settings-actions">
+                  <button class="settings-action-btn" type="button" data-repo-link="star">View on GitHub</button>
+                  <button class="settings-action-btn" type="button" data-repo-link="releases">Check for updates</button>
+                  <button class="settings-action-btn" type="button" data-repo-link="issues">Report an issue</button>
+                  <button class="settings-action-btn" type="button" data-repo-link="demo">Try the live demo</button>
+                </div>
+                <div class="settings-version">
+                  <span id="app-version-info">Mirai Stream 0.3.1</span>
+                  <span>MIT or Apache-2.0</span>
+                </div>
+              </section>
             </div>
 
-            <!-- Account Section -->
-            <div class="settings-section">
-              <h2 class="settings-section__title">Library &amp; Storage</h2>
-              <div id="storage-analytics" class="storage-analytics">
-                <div><strong id="analytics-files">0</strong><span>Library files</span></div>
-                <div><strong id="analytics-library-size">0 B</strong><span>Telegram library</span></div>
-                <div><strong id="analytics-offline-files">0</strong><span>Offline files</span></div>
-                <div><strong id="analytics-offline-size">0 B</strong><span>Offline storage</span></div>
-              </div>
-              <button id="refresh-analytics-btn" class="settings-action-btn">Refresh analytics</button>
-            </div>
-
-            <!-- Downloads Section -->
-            <div class="settings-section">
-              <h2 class="settings-section__title">Downloads</h2>
-              <div id="downloads-list" class="downloads-list"></div>
-              <p id="downloads-empty" class="settings-help">Nothing downloading right now.</p>
-            </div>
-
-            <div class="settings-section">
-              <h2 class="settings-section__title">Share Sources</h2>
-              <p class="settings-help">Export a safe source pack without your Telegram session or credentials.</p>
-              <div class="settings-actions">
-                <button id="export-sources-btn" class="settings-action-btn">Export source pack</button>
-                <button id="import-sources-btn" class="settings-action-btn">Import source pack</button>
-                <input id="import-sources-input" type="file" accept=".mirai-sources.json,application/json" hidden>
-              </div>
-            </div>
-
-            <!-- Account Section -->
-            <div class="settings-section">
-              <h2 class="settings-section__title">Account</h2>
-              <button id="logout-btn" class="settings-logout-btn">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
-                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-                  <polyline points="16 17 21 12 16 7" />
-                  <line x1="21" y1="12" x2="9" y2="12" />
-                </svg>
-                Logout
-              </button>
-            </div>
-
-            <!-- About -->
-            <div class="settings-section">
-              <h2 class="settings-section__title">About</h2>
-              <p class="settings-help">Mirai Stream is an open-source private media library for files in your own Telegram account. It is not affiliated with, endorsed by, or sponsored by Telegram. Use it only with content you have the right to access.</p>
-              <div class="settings-actions">
-                <button class="settings-action-btn" type="button" data-repo-link="star">Star on GitHub</button>
-                <button class="settings-action-btn" type="button" data-repo-link="releases">Check for updates</button>
-                <button class="settings-action-btn" type="button" data-repo-link="issues">Report an issue</button>
-                <button class="settings-action-btn" type="button" data-repo-link="demo">Try the live demo</button>
-              </div>
-              <p class="settings-app-info" id="app-version-info">Mirai Stream 0.3.0</p>
-              <p class="settings-app-info">Licensed under MIT OR Apache-2.0. Playback requires VLC or mpv.</p>
-            </div>
+            <dialog id="sign-out-dialog" class="settings-dialog" aria-labelledby="sign-out-title" aria-describedby="sign-out-desc">
+              <h2 id="sign-out-title">Sign out of Mirai Stream?</h2>
+              <p id="sign-out-desc">You’ll need to sign in with Telegram again to open your library. This does not sign you out of Telegram on your other devices.</p>
+              <form method="dialog" class="settings-actions">
+                <button class="settings-action-btn" value="cancel" autofocus>Stay signed in</button>
+                <button class="settings-logout-btn" value="sign-out">Sign out</button>
+              </form>
+            </dialog>
           </div>
         </div>
 
@@ -572,31 +605,40 @@
           </div>
         </div>
         <div class="detail-modal__body">
-          <div class="detail-modal__actions">
-            <button class="btn btn-primary btn-lg" id="detail-play-btn">
-              <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><path d="M8 5v14l11-7z"/></svg>
-              Play
-            </button>
-            <button class="btn btn-secondary btn-lg" id="detail-restart-btn" style="display:none;">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
-                <polyline points="1 4 1 10 7 10"/>
-                <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>
-              </svg>
-              Start over
-            </button>
-            <button class="btn btn-secondary btn-lg" id="detail-download-btn">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                <polyline points="7 10 12 15 17 10"/>
-                <line x1="12" y1="15" x2="12" y2="3"/>
-              </svg>
-              Download
-            </button>
-          </div>
-          <p class="detail-modal__plot" id="detail-plot"></p>
-          <div class="detail-modal__info-row" id="detail-directors-row" style="display:none;">
-            <span class="detail-modal__info-label">Director</span>
-            <span class="detail-modal__info-value" id="detail-directors"></span>
+          <div class="detail-modal__about" id="detail-about">
+            <div class="detail-modal__poster" id="detail-poster" aria-hidden="true"></div>
+            <div class="detail-modal__content">
+              <div class="detail-modal__actions">
+                <button class="btn btn-primary btn-lg" id="detail-play-btn">
+                  <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><path d="M8 5v14l11-7z"/></svg>
+                  Play
+                </button>
+                <button class="btn btn-secondary btn-lg" id="detail-restart-btn" style="display:none;">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
+                    <polyline points="1 4 1 10 7 10"/>
+                    <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>
+                  </svg>
+                  Start over
+                </button>
+                <button class="btn btn-secondary btn-lg" id="detail-download-btn">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                    <polyline points="7 10 12 15 17 10"/>
+                    <line x1="12" y1="15" x2="12" y2="3"/>
+                  </svg>
+                  Download
+                </button>
+              </div>
+              <div class="detail-modal__resume" id="detail-resume-bar" style="display:none;">
+                <div class="detail-modal__resume-track"><span id="detail-resume-fill"></span></div>
+                <span class="detail-modal__resume-label" id="detail-resume-label"></span>
+              </div>
+              <p class="detail-modal__plot" id="detail-plot"></p>
+              <div class="detail-modal__info-row" id="detail-directors-row" style="display:none;">
+                <span class="detail-modal__info-label">Director</span>
+                <span class="detail-modal__info-value" id="detail-directors"></span>
+              </div>
+            </div>
           </div>
           <div class="detail-modal__cast-section" id="detail-cast-section" style="display:none;">
             <h4 class="detail-modal__cast-title">Cast</h4>

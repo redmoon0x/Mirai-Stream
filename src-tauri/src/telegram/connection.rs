@@ -10,15 +10,17 @@ use grammers_client::update::Update;
 use grammers_client::{Client, InvocationError};
 use grammers_session::storages::SqliteSession;
 use grammers_session::types::{DcOption, PeerInfo};
+use grammers_session::updates::UpdatesLike;
 use grammers_session::{Session as _, SessionData};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
+use tokio::task::AbortHandle;
 use tracing::{info, warn};
 
 const SESSION_DB_FILE: &str = "teledrive.db";
@@ -142,6 +144,8 @@ pub struct ConnectionActor {
     data_dir: PathBuf,
     new_media_tx: broadcast::Sender<NewMediaEvent>,
     generation: Arc<AtomicU64>,
+    pending_updates: Mutex<Option<tokio::sync::mpsc::Receiver<UpdatesLike>>>,
+    update_task: Mutex<Option<AbortHandle>>,
 }
 
 impl ConnectionActor {
@@ -153,6 +157,8 @@ impl ConnectionActor {
             data_dir,
             new_media_tx,
             generation: Arc::new(AtomicU64::new(0)),
+            pending_updates: Mutex::new(None),
+            update_task: Mutex::new(None),
         }
     }
 
@@ -178,9 +184,53 @@ impl ConnectionActor {
     /// Drop the current connection snapshot; the running pool/update task exit
     /// on their own once the generation changes (or after `disconnect`).
     pub fn clear(&self) {
+        self.abort_updates();
         self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(client) = self.client.load_full() {
+            client.disconnect();
+        }
         self.client.store(None);
         self.session.store(None);
+    }
+
+    fn abort_updates(&self) {
+        if let Some(handle) = self
+            .update_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+        self.pending_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    /// Start the update stream after a successful login, if the session was
+    /// initialized while unauthorized.
+    pub fn start_updates_if_idle(&self) {
+        let updates = self
+            .pending_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(updates) = updates else {
+            return;
+        };
+        match self.client() {
+            Ok(client) => {
+                let generation = self.generation.load(Ordering::SeqCst);
+                self.spawn_update_task(client, updates, generation);
+            }
+            Err(_) => {
+                *self
+                    .pending_updates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(updates);
+            }
+        }
     }
 
     async fn open_session(&self) -> Result<Arc<SqliteSession>, AppError> {
@@ -256,6 +306,7 @@ impl ConnectionActor {
 
     pub async fn init(&self, api_id: i32) -> Result<(), AppError> {
         info!("Initializing Telegram Client...");
+        self.abort_updates();
         let session = self.open_session().await?;
 
         let params = ConnectionParams {
@@ -294,7 +345,17 @@ impl ConnectionActor {
         self.client.store(Some(Arc::new(client.clone())));
 
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.spawn_update_task(client, updates, generation);
+        if authorized {
+            self.spawn_update_task(client, updates, generation);
+        } else {
+            // Don't start an update stream on an unauthenticated session: the
+            // login screen needs the sender pool for QR/code login first, and
+            // the stream is started once a login succeeds.
+            *self
+                .pending_updates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(updates);
+        }
         Ok(())
     }
 
@@ -307,7 +368,7 @@ impl ConnectionActor {
         let tx = self.new_media_tx.clone();
         let generation_counter = Arc::clone(&self.generation);
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut stream = match client
                 .stream_updates(updates, UpdatesConfiguration { catch_up: true })
                 .await
@@ -368,6 +429,10 @@ impl ConnectionActor {
 
             let _ = stream.sync_update_state().await;
         });
+        *self
+            .update_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handle.abort_handle());
     }
 }
 

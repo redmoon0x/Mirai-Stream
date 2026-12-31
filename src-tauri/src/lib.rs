@@ -146,8 +146,13 @@ async fn list_offline_files(client: State<'_, TelegramClient>) -> Result<Vec<Off
 }
 
 #[tauri::command]
-async fn start_qr_login(client: State<'_, TelegramClient>) -> Result<QrAuthState, AppError> {
-    client.start_qr_login().await
+async fn start_qr_login(
+    client: State<'_, TelegramClient>,
+    switch_from_phone: Option<bool>,
+) -> Result<QrAuthState, AppError> {
+    client
+        .start_qr_login(switch_from_phone.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -165,10 +170,12 @@ async fn send_password(
 
 #[tauri::command]
 async fn get_user_me(client: State<'_, TelegramClient>) -> Result<serde_json::Value, AppError> {
-    match client.get_me().await {
-        Ok(username) => Ok(serde_json::json!({ "username": username })),
-        Err(e) => Err(e),
-    }
+    let user = client.get_cached_user().await?;
+    Ok(serde_json::json!({
+        "first_name": user.first_name(),
+        "last_name": user.last_name(),
+        "username": user.username(),
+    }))
 }
 
 #[tauri::command]
