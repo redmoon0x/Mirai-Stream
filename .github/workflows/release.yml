@@ -56,10 +56,10 @@ jobs:
           Compress-Archive -Path $exe.FullName -DestinationPath "artifacts/Mirai-Stream_${version}_x64-portable.zip" -Force
 
           $nsis = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter '*.exe' -File -ErrorAction Stop | Select-Object -First 1
-          Copy-Item $nsis.FullName "artifacts/$($nsis.Name)"
+          Copy-Item $nsis.FullName "artifacts/$($nsis.Name.Replace(' ', '.'))"
 
           $msi = Get-ChildItem src-tauri/target/release/bundle/msi -Filter '*.msi' -File -ErrorAction Stop | Select-Object -First 1
-          Copy-Item $msi.FullName "artifacts/$($msi.Name)"
+          Copy-Item $msi.FullName "artifacts/$($msi.Name.Replace(' ', '.'))"
 
           $lines = Get-ChildItem artifacts -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"

@@ -391,7 +391,7 @@
         demoToast('Demo mode: playback opens in VLC or mpv in the desktop app.');
         return null;
       case 'get_app_version':
-        return '0.3.1-demo';
+        return '0.3.2-demo';
       case 'open_repo_link': {
         const urls = {
           star: REPO,
