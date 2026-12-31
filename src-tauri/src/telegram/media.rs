@@ -4,7 +4,7 @@ use crate::error::AppError;
 use grammers_client::media::{Media, PhotoSize};
 use grammers_client::message::Message;
 use grammers_client::Client;
-use grammers_session::types::PeerRef;
+use grammers_session::types::{PeerId, PeerRef};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -58,6 +58,26 @@ async fn fetch_message(
 }
 
 impl TelegramClient {
+    /// grammers 0.12's `get_messages_by_id` filters responses by comparing the
+    /// message's peer id with the requested one. Saved Messages messages arrive
+    /// with the concrete self user id, while the "me" source is addressed with
+    /// the self-user sentinel, so the filter would drop every result. Look
+    /// Saved Messages up under the concrete id instead.
+    async fn message_lookup_peer(&self, peer: PeerRef) -> PeerRef {
+        if peer.id != PeerId::self_user() {
+            return peer;
+        }
+        match self.get_cached_user().await {
+            Ok(me) => me
+                .id()
+                .bare_id()
+                .and_then(PeerId::user)
+                .map(|id| id.to_ambient_ref())
+                .unwrap_or(peer),
+            Err(_) => peer,
+        }
+    }
+
     /// Fetch a message by ID via the shared cache. `try_get_with` coalesces
     /// concurrent lookups for the same message into a single Telegram RPC.
     async fn get_message_cached(
@@ -68,6 +88,7 @@ impl TelegramClient {
     ) -> Result<Message, AppError> {
         let cache_key = format!("{}:{}", source, message_id);
         let client = self.client_snapshot()?;
+        let peer = self.message_lookup_peer(peer).await;
         self.message_cache
             .try_get_with(cache_key, async move {
                 fetch_message(&client, peer, message_id).await

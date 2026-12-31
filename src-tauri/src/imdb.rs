@@ -83,12 +83,18 @@ fn cinemeta_kind(kind: Option<&str>) -> &'static str {
     }
 }
 
-const TITLE_STOPWORDS: [&str; 13] = [
-    "the", "a", "an", "of", "and", "in", "on", "for", "to", "with", "at", "by", "from",
+const TITLE_STOPWORDS: [&str; 15] = [
+    "the", "a", "an", "of", "and", "in", "on", "for", "to", "with", "at", "by", "from", "or", "vs",
 ];
 
 fn title_tokens(value: &str) -> Vec<String> {
-    value
+    // Apostrophes are dropped rather than treated as separators so "Don't"
+    // and a filename's "Dont" compare as the same token.
+    let cleaned: String = value
+        .chars()
+        .filter(|c| *c != '\'' && *c != '\u{2019}')
+        .collect();
+    cleaned
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|token| !token.is_empty() && !TITLE_STOPWORDS.contains(token))
@@ -140,7 +146,8 @@ fn split_trailing_year(query: &str, explicit: Option<i32>) -> (String, Option<i3
 }
 
 /// Score how well a suggestion matches the query. Rejects unrelated titles so a
-/// noisy filename suffix cannot silently produce the wrong film's poster.
+/// noisy filename suffix cannot silently produce the wrong film's poster, while
+/// still tolerating extra release-noise words around an otherwise matching title.
 fn candidate_score(query_tokens: &[String], item: &ImdbItem, year: Option<i32>) -> Option<i32> {
     if query_tokens.is_empty() {
         return None;
@@ -150,34 +157,44 @@ fn candidate_score(query_tokens: &[String], item: &ImdbItem, year: Option<i32>) 
         return None;
     }
 
-    let candidate_set: HashSet<&str> = candidate_tokens.iter().map(String::as_str).collect();
-    let matched = query_tokens
+    let query_set: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
+    let matched = candidate_tokens
         .iter()
-        .filter(|token| candidate_set.contains(token.as_str()))
+        .filter(|token| query_set.contains(token.as_str()))
         .count();
-    let coverage = matched as f32 / query_tokens.len() as f32;
-    // One- and two-word queries are too generic to accept partial matches.
-    let min_coverage = if query_tokens.len() <= 2 { 1.0 } else { 0.7 };
-    if coverage < min_coverage {
+    if matched == 0 {
         return None;
     }
 
-    if let (Some(wanted), Some(candidate_year)) = (year, item.y) {
-        if (candidate_year - wanted).abs() > 1 {
-            return None;
-        }
+    let candidate_coverage = matched as f32 / candidate_tokens.len() as f32;
+    let query_coverage = matched as f32 / query_tokens.len() as f32;
+
+    // Extra words in the query are usually release noise ("Kannada Hd",
+    // "1080p", "Uncut"). Extra words in the candidate mean it is a different
+    // title (a sequel, a longer variant), so reject those.
+    if candidate_coverage < 0.66 {
+        return None;
     }
 
-    let extra = candidate_tokens.len().saturating_sub(matched) as i32;
-    let is_exact =
-        matched == query_tokens.len() && candidate_tokens.len() == query_tokens.len();
-    let mut score = (coverage * 100.0) as i32;
+    let is_exact = matched == query_tokens.len() && candidate_tokens.len() == query_tokens.len();
+    let mut score = (candidate_coverage * 70.0 + query_coverage * 60.0) as i32;
     if is_exact {
         score += 40;
     }
-    score -= extra * 2;
+    let extra_query_tokens = query_tokens.len().saturating_sub(matched) as i32;
+    score -= extra_query_tokens * 3;
+
     if let (Some(wanted), Some(candidate_year)) = (year, item.y) {
-        score += if wanted == candidate_year { 30 } else { 10 };
+        let diff = (candidate_year - wanted).abs();
+        if diff == 0 {
+            score += 30;
+        } else if diff <= 1 {
+            score += 10;
+        } else {
+            // Filenames occasionally carry an off-by-several-scale year; keep
+            // the candidate but prefer one whose year matches.
+            score -= 25;
+        }
     }
     Some(score)
 }
@@ -189,12 +206,21 @@ fn pick_best_candidate(
     kind_hint: Option<&str>,
 ) -> Option<ImdbItem> {
     let query_tokens = title_tokens(query);
-    items
+    let mut best: Option<(i32, ImdbItem)> = None;
+    for item in items
         .into_iter()
         .filter(|item| item.id.starts_with("tt") && kind_matches_hint(item.q.as_deref(), kind_hint))
-        .filter_map(|item| candidate_score(&query_tokens, &item, year).map(|score| (score, item)))
-        .max_by_key(|(score, _)| *score)
-        .map(|(_, item)| item)
+    {
+        let Some(score) = candidate_score(&query_tokens, &item, year) else {
+            continue;
+        };
+        // Keep the first candidate on ties so the suggestion endpoint's
+        // relevance ordering is preserved (important for generic one-word titles).
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, item));
+        }
+    }
+    best.map(|(_, item)| item)
 }
 
 pub async fn get_movie_poster(
@@ -203,6 +229,45 @@ pub async fn get_movie_poster(
     kind_hint: Option<&str>,
 ) -> Result<Option<MovieDetails>, reqwest::Error> {
     let (query, year) = split_trailing_year(query, year);
+
+    // The IMDb suggestion endpoint is prefix-based: release noise left after
+    // the title ("Her 2013 Bluray 720p", "Ramayana Kannada Hd") stops it
+    // returning the film at all. Conversely, generic one-word titles ("Charlie")
+    // often only surface when the year is appended to the query. Try the full
+    // query plus a year-suffixed variant, then drop trailing words.
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    let mut bases: Vec<String> = vec![query.clone()];
+    if tokens.len() > 1 {
+        for trim in 1..=4.min(tokens.len() - 1) {
+            bases.push(tokens[..tokens.len() - trim].join(" "));
+        }
+    }
+    let year_suffix = year.map(|y| y.to_string());
+    let mut attempts: Vec<String> = Vec::new();
+    for base in bases {
+        let has_year = year_suffix
+            .as_deref()
+            .map(|y| base.split_whitespace().any(|t| t == y))
+            .unwrap_or(false);
+        if let Some(y) = year_suffix.as_deref().filter(|_| !has_year) {
+            attempts.push(format!("{} {}", base, y));
+        }
+        attempts.push(base);
+    }
+
+    for attempt in attempts {
+        if let Some(details) = lookup_movie_details(&attempt, year, kind_hint).await? {
+            return Ok(Some(details));
+        }
+    }
+    Ok(None)
+}
+
+async fn lookup_movie_details(
+    query: &str,
+    year: Option<i32>,
+    kind_hint: Option<&str>,
+) -> Result<Option<MovieDetails>, reqwest::Error> {
     let mut url = reqwest::Url::parse("https://v3.sg.media-imdb.com/suggestion/x/")
         .expect("IMDb suggestion base URL should be valid");
     let path_segment = format!("{}.json", query.trim());
@@ -210,10 +275,13 @@ pub async fn get_movie_poster(
         .expect("IMDb suggestion base URL should support path segments")
         .push(&path_segment);
 
-    let response = imdb_client().get(url).send().await?.error_for_status()?;
+    let response = imdb_client().get(url).send().await?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
     let imdb_data: ImdbResponse = response.json().await?;
 
-    let Some(m) = pick_best_candidate(imdb_data.d, &query, year, kind_hint) else {
+    let Some(m) = pick_best_candidate(imdb_data.d, query, year, kind_hint) else {
         return Ok(None);
     };
 
@@ -562,5 +630,62 @@ mod tests {
         ];
         let picked = pick_best_candidate(items, "Dark", None, Some("tv")).unwrap();
         assert_eq!(picked.id, "tt0000001");
+    }
+
+    #[test]
+    fn release_noise_around_the_title_is_tolerated() {
+        let items = vec![suggestion(
+            "tt37535100",
+            "Bethlehem Kudumba Unit",
+            Some(2026),
+            Some("feature"),
+        )];
+        // Filenames may leave language/quality words in the query.
+        let picked = pick_best_candidate(
+            items,
+            "Bethlehem Kudumba Unit Kannada Hq Hdrip",
+            Some(2026),
+            None,
+        )
+        .unwrap();
+        assert_eq!(picked.id, "tt37535100");
+
+        let items = vec![suggestion("tt3000001", "Ramayana", Some(2026), Some("feature"))];
+        let picked = pick_best_candidate(items, "Ramayana Kannada Hd", None, None).unwrap();
+        assert_eq!(picked.id, "tt3000001");
+    }
+
+    #[test]
+    fn a_single_candidate_survives_a_year_mismatch() {
+        let items = vec![suggestion(
+            "tt1848926",
+            "Hello Ghost",
+            Some(2010),
+            Some("feature"),
+        )];
+        let picked = pick_best_candidate(items, "Hello Ghost", Some(2024), None).unwrap();
+        assert_eq!(picked.id, "tt1848926");
+    }
+
+    #[test]
+    fn apostrophes_do_not_split_title_tokens() {
+        let items = vec![suggestion(
+            "tt27950365",
+            "Nagendran's Honeymoons",
+            Some(2024),
+            Some("TV series"),
+        )];
+        let picked = pick_best_candidate(items, "Nagendrans Honeymoons", Some(2024), None).unwrap();
+        assert_eq!(picked.id, "tt27950365");
+    }
+
+    #[test]
+    fn first_candidate_wins_ties() {
+        let items = vec![
+            suggestion("tt38235589", "Kurukshetra", Some(2025), Some("TV series")),
+            suggestion("tt7968456", "Kurukshetra", Some(2019), Some("feature")),
+        ];
+        let picked = pick_best_candidate(items, "Kurukshetra", None, None).unwrap();
+        assert_eq!(picked.id, "tt38235589");
     }
 }

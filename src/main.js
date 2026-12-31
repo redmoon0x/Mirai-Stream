@@ -681,6 +681,10 @@ function cleanupIntervals() {
         clearInterval(id);
     }
     activeIntervals.clear();
+    if (metadataRetryTimer) {
+        clearTimeout(metadataRetryTimer);
+        metadataRetryTimer = null;
+    }
 }
 
 // ===========================================
@@ -2704,29 +2708,31 @@ async function openRepoLink(kind) {
 // MOVIE API INTEGRATION (IMDb via Rust Backend)
 // ===========================================
 
-const MEDIA_EXT_RE = /\.(?:mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|mts|vob|rmvb|rm|3gp|mpg|mpeg|m4a|mp3|flac|ogg|opus|wav|aac|m3u8)$/i;
+const MEDIA_EXT_RE = /(?:\.(?:mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|mts|vob|rmvb|rm|3gp|mpg|mpeg|m4a|mp3|flac|ogg|opus|wav|aac|m3u8))+$/i;
 const EMOJI_RE = /[\u{1F000}-\u{1FFFF}]|[\u{2600}-\u{27BF}]|[\u{2B00}-\u{2BFF}]|[\u{FE00}-\u{FEFF}]|[\u{1F900}-\u{1F9FF}]|[\uD800-\uDBFF][\uDC00-\uDFFF]/gu;
 
 const TITLE_STOPWORDS = new Set([
     'the', 'a', 'an', 'of', 'and', 'in', 'on', 'for', 'to', 'with', 'at', 'by', 'from', 'or', 'vs',
 ]);
 
-// Quality / codec / source / audio tokens. Everything after the first of these
-// in a release filename is metadata noise (including trailing channel tags).
-const RELEASE_CUT_RE = /\b(?:2160p?|1080p?|720p?|480p?|360p?|4k|uhd|hdr10?\+?|hdr|sdr|bluray|brrip|bdrip|webrip|web[-.\s]?dl|webdl|hdtv|dvdrip|dvdscr|hdrip|hdcam|predvd|cam|x264|x265|h\.?264|h\.?265|hevc|avc|xvid|divx|10bit|8bit|remux|aac|ac3|eac3|dts(?:-hd|-ma|-x)?|truehd|atmos|flac|mp3|dd\+?5\.?1|ddp)/i;
+// Quality / codec / source / audio / language / release-flag tokens. Everything
+// after the first of these in a release filename is metadata noise (including
+// trailing channel tags). Boundaries use non-alphanumeric lookarounds instead
+// of \b because Telegram filenames separate words with underscores, which JS
+// regexes count as word characters.
+const RELEASE_CUT_RE = /(?<![a-z0-9])(?:2160p?|1440p?|1080p?|720p?|480p?|360p?|240p?|4k|8k|2k|uhd|fhd|hd|sd|hq|hdr10?\+?|hdr|sdr|dv|bluray|blu-ray|brrip|bdrip|bdremux|remux|webrip|web[-. ]?dl|webdl|web[-. ]?hd|webhd|hdtv|hdrip|hdts|hdtc|camrip|cam|hdcam|predvd|dvdrip|dvdscr|tsrip|prehd|x264|x265|h\.?264|h\.?265|hevc|avc|xvid|divx|av1|vp9|10bit|8bit|hi10p|aac\d?|ac3|eac3|dts(?:[- ]?(?:hd|ma|x))?|truehd|atmos|flac|mp3|dd\+?\d(?:\.\d)?|ddp|6ch|2ch|5\.1|7\.1|2\.0|\d{3,4}kbps|\d{3,4}mb|extended|unrated|uncut|uncensored|directors? cut|theatrical|remastered|imax|open matte|hybrid|proper|repack|internal|readnfo|retail|complete|combined|ova|dubb|dubbed|dub|subbed|esubs?|msubs?|subtitles?|subs?|dual|multi|audio|true\s+web|amzn|zee5|netflix|hotstar|webseries|full\s+(?:movie|film)|br)(?![a-z0-9])/i;
 
 const SITE_GROUP_TOKENS = 'YIFY|YTS(?:\\.MX|\\.AG)?|RARBG|SPARKS|GECKOS|FGT|EVO|NTb|NTG|CMRG|FLEET|BLOW|SiGMA|AGLET|Pahe|PSA|QxR|USURY|Yamraaj|XDMovi|SSR|GalaxyRG|MkvCage|MkvHub|MkvKing|Tigole|FraMeSToR|LAZYCUNTS|TOMMY|HANDJOB|TGx|CMS|HONE|FRDS|TTR|AMZN|Movies?Mod|Movies?Drive|VegaMovies|HDHub4u|FilmyZilla|TamilRockers|Tamilmv|MoviesDA|1TamilMV|Bolly4u|Khatrimaza|WorldFree4u|Filmywap|Mp4moviez|Coolmoviez|Rdxhd|Movierulz|Jalshamoviez|Downloadhub|Skymovieshd|Cinemavilla|Isaimini|Tamilyogi|Gomovies|KatMovieHD|Moviesflix|MoviesKi|MkvMoviesPoint|MkvCinemas|PagalMovies|ExtraMovies|IBOMMA|TelegramChannel|HTMoviez|9xMovies|Movies4u|MoviesVerse|MoviesPoint|MoviesZilla|FilmZone|FilmClub|PrimeFlix|MovieHub|FreeMovies|MoviesFlix|World4uFree';
 const SITE_GROUP_RE = new RegExp(`\\b(?:${SITE_GROUP_TOKENS})\\b`, 'gi');
-const DOMAIN_TOKEN_RE = /\b[a-z0-9-]+\.(?:com|net|org|in|me|to|xyz|club|live|pro)\b/gi;
+const DOMAIN_TOKEN_RE = /\b[a-z0-9-]+\.(?:com|net|org|in|xyz|club|live|pro)\b/gi;
 
-const LANGUAGE_WORDS = 'hindi|tamil|telugu|kannada|malayalam|bengali|punjabi|marathi|gujarati|urdu|english|korean|japanese|chinese|arabic|spanish|french|german|italian|portuguese|russian|turkish|thai|vietnamese';
-const LANGUAGE_PHRASE_RE = new RegExp(`\\b(?:(?:${LANGUAGE_WORDS})\\s+(?:dubbed|dub|subbed|subs?|subtitles?)|(?:dual|multi)\\s*audio|dual\\s*audio|multi\\s*audio)\\b`, 'gi');
-const DUBBED_SUB_RE = /\b(?:dubbed|dub|subbed|esubs?|subtitles?|subs?|dual|multi|audio)\b/gi;
-const RELEASE_FLAGS_RE = /\b(?:extended|unrated|directors?\s*\.?\s*cut|theatrical|remastered|imax|open\s*matte|hybrid|proper|repack|internal|readnfo|retail|remux|complete)\b/gi;
+const LANGUAGE_WORDS = 'hindi|tamil|telugu|kannada|malayalam|bengali|punjabi|marathi|gujarati|urdu|english|korean|japanese|chinese|arabic|spanish|french|german|italian|portuguese|russian|turkish|thai|vietnamese|kannad';
+const LANGUAGE_PHRASE_RE = new RegExp(`\\b(?:(?:${LANGUAGE_WORDS})\\s+(?:dubbed|dubb|dub|subbed|subs?|subtitles?|hq|hdrip|hdtc|hd|uncut)|(?:dual|multi)\\s*audio|dual\\s*audio|multi\\s*audio)\\b`, 'gi');
+const DUBBED_SUB_RE = /\b(?:dubbed|dubb|dub|subbed|esubs?|msubs?|subtitles?|subs?|dual|multi|audio)\b/gi;
+const RELEASE_FLAGS_RE = /\b(?:extended|unrated|uncut|uncensored|directors?\s*\.?\s*cut|theatrical|remastered|imax|open\s*matte|hybrid|proper|repack|internal|readnfo|retail|remux|complete|combined|ova|webseries)\b/gi;
 const UPPER_RELEASE_FLAGS_RE = /\b(?:REAL|PROPER|REPACK|INTERNAL|READNFO|RETAIL|REMUX)\b/g;
-const TRAILING_LANGUAGE_RE = new RegExp(`(?:^|\\s)(?:${LANGUAGE_WORDS})\\s*$`, 'i');
 const TRAILING_PROMO_RE = /(?:\s*[-–]?\s*\b(?:official\s+)?(?:trailer|teaser|promo)\b)+\s*$/i;
-const SERIES_MARKER_RE = /\bS\d{1,2}[\s._-]*E\d{1,3}\b|\b\d{1,2}\s*x\s*\d{1,3}\b|\bSeason\s*\d{1,2}\b|\bEpisode\s*\d{1,3}\b/i;
+const SERIES_MARKER_RE = /\bS\d{1,2}[\s._-]*E\d{1,3}\b|\b\d{1,2}\s*x\s*\d{1,3}\b|\bSeason\s*\d{1,2}\b|\bEpisode\s*\d{1,3}\b|\bEP\.?\s*\d{1,3}(?:\s*[-–]\s*(?:EP)?\d{1,3})?\b|\bCOMBINED\b/i;
 
 const titleParseCache = new Map();
 const seriesParseCache = new Map();
@@ -2750,6 +2756,7 @@ function isNoiseGroup(text) {
     const trimmed = (text || '').trim();
     if (!trimmed) return true;
     if (/^(?:19|20)\d{2}$/.test(trimmed)) return true;
+    if (new RegExp(`^(?:${LANGUAGE_WORDS})$`, 'i').test(trimmed)) return true;
     if (regexMatches(SERIES_MARKER_RE, trimmed)) return true;
     if (regexMatches(RELEASE_CUT_RE, trimmed)) return true;
     if (regexMatches(SITE_GROUP_RE, trimmed)) return true;
@@ -2757,6 +2764,7 @@ function isNoiseGroup(text) {
     const withoutNoise = trimmed
         .replace(/(?:19|20)\d{2}/g, ' ')
         .replace(RELEASE_CUT_RE, ' ')
+        .replace(new RegExp(`\\b(?:${LANGUAGE_WORDS})\\b`, 'gi'), ' ')
         .replace(/\b(?:hd|sd|fhd|2k|8k|hq|atmos|truehd|ddp?|dd\+?5\.?1)\b/gi, ' ')
         .replace(DUBBED_SUB_RE, ' ')
         .replace(RELEASE_FLAGS_RE, ' ')
@@ -2769,15 +2777,20 @@ function isNoiseGroup(text) {
 function looksLikeSiteSegment(segment) {
     const text = (segment || '').trim();
     if (!text) return true;
+    if (/^\d{2,4}p?$/i.test(text)) return true;
+    if (/^(?:19|20)\d{2}$/.test(text)) return true;
+    if (/^[xX]\d{1,2}$/.test(text)) return true;
     if (text.split(/\s+/).length > 5) return false;
-    return /telegram|t\.me|channel\b|movies?(?:drive|mod|flix|hub|verse|villa|point|adda|zone|king|4u)|moviez|filmy|hdhub|katmovie|mkv|4u\b|zilla|free\s*(?:movie|download)|official|trailer|teaser|promo|download/i.test(text);
+    return /telegram|t\.me|channel\b|movies?(?:drive|mod|flix|hub|verse|villa|point|adda|zone|king|4u)|moviez|moviesz|filmy|hdhub|katmovie|mkv|4u\b|zilla|free\s*(?:movie|download)|official|trailer|teaser|promo|download|challengers/i.test(text);
 }
 
-function stripSiteSegments(title) {
-    const parts = title.split(/\s+[-–]\s+/);
-    if (parts.length < 2) return title;
-    const kept = parts.filter(part => !looksLikeSiteSegment(part));
-    return kept.length ? kept.join(' - ') : title;
+/** Whether a string begins with a release-noise token (used after a year). */
+function startsWithReleaseNoise(tail) {
+    if (!tail) return true;
+    if (new RegExp(`^(?:${LANGUAGE_WORDS})(?![a-z0-9])`, 'i').test(tail)) return true;
+    if (/^(?:dubb?ed?|dual|multi|subs?|subtitles?|esubs?|full\s+(?:movie|film)|seasons?|webseries|true\s+web)(?![a-z0-9])/i.test(tail)) return true;
+    const match = tail.match(RELEASE_CUT_RE);
+    return !!match && match.index === 0;
 }
 
 function findReleaseYear(text) {
@@ -2787,15 +2800,31 @@ function findReleaseYear(text) {
         const after = text.slice(match.index + match[1].length);
         const inBracket = /[([{]\s*$/.test(before) && /^\s*[\])}]/.test(after);
         if (!inBracket && !/[A-Za-z0-9]/.test(before)) continue;
-        const tail = after.replace(/^[\s._\-)\]}:]+/, '');
-        const followedByNoiseOrEnd =
-            tail === '' ||
-            /^(?:2160p?|1080p?|720p?|480p?|360p?|4k|uhd|hdr|sdr|bluray|brrip|bdrip|webrip|web[-.\s]?dl|webdl|hdtv|dvdrip|dvdscr|hdrip|hdcam|predvd|cam|x264|x265|h\.?264|h\.?265|hevc|avc|10bit|aac|ac3|dts|flac|mp3|hindi|tamil|telugu|english|dual|multi|dubbed|sub|extended|unrated|remux|proper|repack)\b/i.test(tail);
-        if (inBracket || followedByNoiseOrEnd) {
+        const tail = after.replace(/^[\s)\]}:.,\-]+/, '');
+        if (inBracket || startsWithReleaseNoise(tail)) {
             return { year: match[1], index: match.index };
         }
     }
     return null;
+}
+
+/**
+ * Telegram uploaders often prepend channel handles to filenames
+ * ("KnMoviez Gandhada Gudi", "THE DD MOVIEZ Rakshasa", "Sandalwood Ayogya 2").
+ * Drop those leading tag words when they sit in front of the actual title.
+ */
+function stripLeadingChannelPrefix(title) {
+    const words = title.split(/\s+/).filter(Boolean);
+    if (words.length < 2) return title;
+    const channelRe = /moviez|moviesz|sandalwood/i;
+    let cutIndex = -1;
+    const limit = Math.min(words.length - 1, 3);
+    for (let i = 0; i < limit; i++) {
+        if (channelRe.test(words[i])) cutIndex = i;
+    }
+    if (cutIndex < 0) return title;
+    const rest = words.slice(cutIndex + 1).join(' ');
+    return rest || title;
 }
 
 function toTitleCase(text) {
@@ -2824,21 +2853,35 @@ function extractMovieTitle(filename) {
         title = title.replace(MEDIA_EXT_RE, '');
         title = title.replace(EMOJI_RE, ' ');
 
-        // URLs and Telegram handles are always noise.
+        // URLs, Telegram handles and domains are always noise.
         title = title.replace(/(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/\S+/gi, ' ');
         title = title.replace(/(?:https?:\/\/|www\.)\S+/gi, ' ');
         title = title.replace(DOMAIN_TOKEN_RE, ' ');
+        title = title.replace(/(^|\s)@[A-Za-z0-9_]{3,}/g, ' ');
 
-        // Channel-style separators split title from appended channel tags.
-        title = title.split(/[|+~]/)[0].trim();
-        title = title.replace(/(^|\s)@[A-Za-z0-9_]{3,}\b/g, ' ');
+        // Channel-style separators split the title from appended channel tags.
+        title = title.replace(/[|+~].*$/, ' ');
+
+        // Drop channel segments like "MoviezAddaKA - ..." or "720" between dashes.
+        const segments = title.split(/\s+[-–]\s+/);
+        if (segments.length > 1) {
+            const kept = segments.filter(part => !looksLikeSiteSegment(part));
+            title = kept.length ? kept.join(' ') : segments.join(' ');
+        }
+
+        // Normalize word separators before year detection and token matching.
+        title = title.replace(/[._]+/g, ' ').replace(/#/g, ' ').replace(/,/g, ' ');
 
         // Year is extracted before bracketed noise groups disappear.
         const yearInfo = findReleaseYear(title);
         const year = yearInfo ? yearInfo.year : null;
 
+        // Truncated Telegram filenames leave unclosed brackets at the end.
+        title = title.replace(/[\[{][^\]}]*$/g, ' ');
+        title = title.replace(/\([^)]*$/g, ' ');
         // Square/curly brackets are almost always channel or release tags.
         title = title.replace(/[\[{][^\]}]*[\]}]/g, ' ');
+        title = title.replace(/[\[\]{}]/g, ' ');
         // Parentheses are kept only when they carry part of the title ("(500) Days").
         title = title.replace(/\(([^()]*)\)/g, (match, inner) => isNoiseGroup(inner) ? ' ' : ` ${inner} `);
 
@@ -2846,11 +2889,12 @@ function extractMovieTitle(filename) {
         const cutIndex = title.search(RELEASE_CUT_RE);
         if (cutIndex >= 0) title = title.slice(0, cutIndex);
 
+        title = stripLeadingChannelPrefix(title);
+
         if (year) {
             title = title.replace(new RegExp(`(?<![A-Za-z0-9])${year}(?![A-Za-z0-9])`), ' ');
         }
 
-        title = stripSiteSegments(title);
         title = title.replace(SITE_GROUP_RE, ' ');
         title = title.replace(LANGUAGE_PHRASE_RE, ' ');
         title = title.replace(DUBBED_SUB_RE, ' ');
@@ -2858,16 +2902,20 @@ function extractMovieTitle(filename) {
         title = title.replace(UPPER_RELEASE_FLAGS_RE, ' ');
         title = title.replace(TRAILING_PROMO_RE, ' ');
 
-        // A standalone language token at the very end is a release tag, not a title.
+        // Trailing language tags (also when glued to the previous word, e.g.
+        // "ImmortalKannada") and leftover season markers like "S01".
         let previous;
         do {
             previous = title;
-            title = title.replace(TRAILING_LANGUAGE_RE, '').trim();
+            title = title.replace(new RegExp(`\\s*(?:${LANGUAGE_WORDS})\\s*$`, 'i'), '').trim();
+            title = title.replace(/\s+[Ss]\d{1,2}\s*$/, '').trim();
         } while (title !== previous);
 
-        title = title.replace(/[-_.]+/g, ' ');
+        title = title.replace(/[-_]+/g, ' ');
         title = title.replace(/\s+/g, ' ').trim();
-        title = title.replace(/^[\s\-–:;,.]+|[\s\-–:;,.!?()\[\]{}]+$/g, '').trim();
+        title = title.replace(/^[\s\-–:;,.!?()[\]{}#]+|[\s\-–:;,.!?()[\]{}#]+$/g, '').trim();
+
+        const rawTitle = title;
 
         if (!title) {
             title = cacheKey.replace(MEDIA_EXT_RE, '').replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -2875,7 +2923,7 @@ function extractMovieTitle(filename) {
         title = toTitleCase(title);
         if (title.length > 80) title = title.substring(0, 80).trim();
 
-        return { title, year };
+        return { title, year, rawTitle: rawTitle || title };
     });
 }
 
@@ -2891,6 +2939,7 @@ function normalizeSeriesFilename(filename) {
     let name = String(filename || '').replace(MEDIA_EXT_RE, '').replace(EMOJI_RE, ' ');
     name = name.replace(/(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/\S+/gi, ' ');
     name = name.replace(/(^|\s)@[A-Za-z0-9_]{3,}\b/g, ' ');
+    name = name.replace(/#/g, ' ');
     // Keep bracketed segments only when they carry an episode marker; drop
     // channel tags like [MoviesDrive] or (1080p) before parsing.
     name = name.replace(/[\[{]([^\]}]*)[\]}]/g, (match, inner) => SERIES_MARKER_RE.test(inner) ? ` ${inner} ` : ' ');
@@ -3184,8 +3233,17 @@ function normalizeTitleKey(value) {
 function titleMatchTokens(value) {
     return (value || '')
         .toLowerCase()
+        .replace(/['\u2019]/g, '')
         .split(/[^a-z0-9\u00c0-\uffff]+/i)
         .filter(token => token && !TITLE_STOPWORDS.has(token));
+}
+
+/** Tokens match exactly, or when one is the other with a 1-2 char uploader prefix. */
+function tokensEquivalent(a, b) {
+    if (a === b) return true;
+    const [longer, shorter] = a.length >= b.length ? [a, b] : [b, a];
+    const extra = longer.length - shorter.length;
+    return shorter.length >= 4 && extra >= 1 && extra <= 2 && longer.endsWith(shorter);
 }
 
 function durationsCompatible(fileA, fileB) {
@@ -3353,7 +3411,7 @@ function compareFileQuality(file1, file2) {
  * provider stay valid for the full 24h cache TTL, so without this a stale record
  * with an empty Plot would keep suppressing descriptions until it expired.
  */
-const IMDB_CACHE_VERSION = 'v3';
+const IMDB_CACHE_VERSION = 'v4';
 const resolvedMovieInfo = new Map();
 
 function resolvedInfoKey(title, year, hint = 'auto') {
@@ -3451,19 +3509,27 @@ async function searchIMDb(title, { year = null, kind = null } = {}) {
 function titleMatchStats(parsedTitle, resultTitle) {
     const a = titleMatchTokens(parsedTitle);
     const b = titleMatchTokens(resultTitle);
-    const setB = new Set(b);
-    const matched = a.filter(token => setB.has(token)).length;
+    const used = new Set();
+    let matched = 0;
+    for (const token of b) {
+        const idx = a.findIndex((candidate, i) => !used.has(i) && tokensEquivalent(candidate, token));
+        if (idx >= 0) {
+            used.add(idx);
+            matched++;
+        }
+    }
     const coverage = a.length ? matched / a.length : 0;
-    const union = new Set([...a, ...b]).size;
+    const resultCoverage = b.length ? matched / b.length : 0;
+    const union = a.length + b.length - matched;
     const jaccard = union ? matched / union : 0;
-    return { a, b, matched, coverage, jaccard };
+    return { a, b, matched, coverage, resultCoverage, jaccard };
 }
 
 function titlesMatchForMetadata(parsedTitle, resultTitle) {
-    const { a, b, coverage, jaccard } = titleMatchStats(parsedTitle, resultTitle);
+    const { a, b, resultCoverage, coverage } = titleMatchStats(parsedTitle, resultTitle);
     if (!a.length || !b.length) return false;
-    if (coverage >= 0.85 && jaccard >= 0.7) return true;
-    return coverage >= 0.75 && b.length <= a.length && jaccard >= 0.7;
+    if (resultCoverage >= 0.85 && coverage >= 0.6) return true;
+    return resultCoverage >= 0.66 && coverage >= 0.75;
 }
 
 function isReasonableMetadata(parsedTitle, parsedYear, result) {
@@ -3471,52 +3537,103 @@ function isReasonableMetadata(parsedTitle, parsedYear, result) {
     const stats = titleMatchStats(parsedTitle, result.Title);
     if (!stats.a.length || !stats.b.length) return false;
 
-    let yearMatches = false;
+    let yearMismatch = false;
     if (parsedYear) {
         const resultYear = parseInt(String(result.Year || '').slice(0, 4), 10);
         if (Number.isFinite(resultYear) && resultYear > 1800) {
-            if (Math.abs(resultYear - Number(parsedYear)) > 1) return false;
-            yearMatches = true;
+            if (Math.abs(resultYear - Number(parsedYear)) > 1) yearMismatch = true;
         }
     }
 
-    if (stats.coverage >= 0.85 && stats.jaccard >= 0.7) return true;
-    if (stats.coverage >= 0.75 && stats.b.length <= stats.a.length && stats.jaccard >= 0.7) return true;
-    // A matching year lets us tolerate one unknown noise word from a filename.
-    return yearMatches && stats.coverage >= 0.65 && stats.jaccard >= 0.6;
+    // Multi-word titles whose words all appear in the parsed filename are a
+    // solid match even if the filename carried a different release year.
+    if (stats.resultCoverage >= 0.9) {
+        if (stats.b.length >= 2) return true;
+        return !yearMismatch;
+    }
+    // Shorter IMDb title inside a noisy parsed title ("Hitori No Shita" →
+    // "Hitori no Shita: The Outcast"). Year must not contradict.
+    if (stats.resultCoverage >= 0.66 && stats.coverage >= 0.75) {
+        return !yearMismatch;
+    }
+    return false;
 }
 
 /**
  * Build query variants from the cleaned title. The full title is tried first;
- * shorter prefixes are a fallback, and every result is validated against the
- * full parsed title before being accepted.
+ * shorter prefixes and de-noised variants are fallbacks, and every result is
+ * validated against the full parsed title before being accepted.
  */
-function buildTitleVariants(cleanedTitle, year) {
+function buildTitleVariants(cleanedTitle, year, filename = '') {
     const variants = [];
+    const seen = new Set();
     const add = (title, variantYear = year) => {
         const clean = (title || '').trim();
         if (clean.length < 2) return;
         const key = `${clean.toLowerCase()}|${variantYear || ''}`;
-        if (variants.some(variant => variant.key === key)) return;
+        if (seen.has(key)) return;
+        seen.add(key);
         variants.push({ key, title: clean, year: variantYear });
     };
+    const addWithYearFallback = (title) => {
+        add(title, year);
+        // The filename year is sometimes off; retry without the hint.
+        if (year) add(title, null);
+    };
 
-    const title = (cleanedTitle || '').trim();
-    add(title);
-    if (title.includes(' - ')) {
-        const head = title.split(' - ')[0].trim();
-        if (head.length >= 2) add(head);
+    const parsed = filename ? extractMovieTitle(filename) : null;
+    const rawTitle = (parsed?.rawTitle || cleanedTitle || '').trim();
+
+    // 1. Primary cleaned title.
+    addWithYearFallback(cleanedTitle);
+
+    if (rawTitle) {
+        const words = rawTitle.split(/\s+/).filter(Boolean);
+        if (words.length) {
+            // 2. Telegram uploaders glue random 1-2 char prefixes onto titles
+            // ("cUdta Teer", "5Dada", "TAHello Ghost", "RSpider-Man").
+            const first = words[0];
+            let trimmedFirst = null;
+            if (/^\d{1,3}(?=[A-Za-z])/.test(first)) trimmedFirst = first.replace(/^\d{1,3}/, '');
+            else if (/^[a-z](?=[A-Z])/.test(first)) trimmedFirst = first.slice(1);
+            else if (/^[A-Z]{2}(?=[A-Z][a-z])/.test(first)) trimmedFirst = first.slice(2);
+            else if (/^[A-Z](?=[A-Z][a-z])/.test(first)) trimmedFirst = first.slice(1);
+            if (trimmedFirst && trimmedFirst.length >= 2) {
+                addWithYearFallback([trimmedFirst, ...words.slice(1)].join(' '));
+            }
+        }
+        if (words.length >= 3) {
+            // 3. A short leading token is usually channel noise ("Dno Extreme Job").
+            const first = words[0];
+            if (first.length <= 3 && !TITLE_STOPWORDS.has(first.toLowerCase()) && !/^\d+$/.test(first)) {
+                addWithYearFallback(words.slice(1).join(' '));
+            }
+        }
+        if (words.length >= 2) {
+            // 4. "Show Seasons"/"Webseries" style suffixes, also glued to the last word.
+            const last = words[words.length - 1];
+            if (/^seasons{1,2}$/i.test(last) || /^webseries$/i.test(last)) {
+                addWithYearFallback(words.slice(0, -1).join(' '));
+            } else {
+                const glued = last.match(/^(.{3,}?)(?:seasons{1,2}|season|webseries)$/i);
+                if (glued) {
+                    addWithYearFallback([...words.slice(0, -1), glued[1]].join(' '));
+                }
+            }
+        }
     }
-    const words = title.split(/\s+/).filter(Boolean);
+
+    // 5. Last resort for long noisy titles: shrink from the end.
+    const words = (cleanedTitle || '').trim().split(/\s+/).filter(Boolean);
     if (words.length > 5) {
-        add(words.slice(0, 5).join(' '));
-        add(words.slice(0, 4).join(' '));
+        add(words.slice(0, 5).join(' '), null);
+        add(words.slice(0, 4).join(' '), null);
     } else if (words.length > 4) {
-        add(words.slice(0, 4).join(' '));
+        add(words.slice(0, 4).join(' '), null);
     } else if (words.length > 3) {
-        add(words.slice(0, 3).join(' '));
+        add(words.slice(0, 3).join(' '), null);
     }
-    return variants;
+    return variants.slice(0, 8);
 }
 
 /**
@@ -3539,7 +3656,7 @@ async function searchMovieInfo(filename, hint = 'auto') {
     }
 
     const fetchPromise = (async () => {
-        for (const variant of buildTitleVariants(title, year)) {
+        for (const variant of buildTitleVariants(title, year, filename)) {
             const result = await searchIMDb(variant.title, {
                 year: variant.year,
                 kind: effectiveHint === 'tv' ? 'tv' : null,
@@ -3727,6 +3844,31 @@ function queueSeriesMetadata(series) {
     if (changed) pumpMetadataQueue();
 }
 
+let metadataRetryTimer = null;
+
+function scheduleMetadataRetry() {
+    if (metadataRetryTimer) return;
+    let earliest = Infinity;
+    for (const until of failedMetadataUntil.values()) {
+        if (until > Date.now() && until < earliest) earliest = until;
+    }
+    if (!Number.isFinite(earliest)) return;
+    metadataRetryTimer = setTimeout(() => {
+        metadataRetryTimer = null;
+        const now = Date.now();
+        for (const [key, until] of [...failedMetadataUntil.entries()]) {
+            if (until <= now) failedMetadataUntil.delete(key);
+        }
+        if (!elements.authScreen || elements.authScreen.style.display !== 'none') return;
+        if (currentView === 'home') {
+            renderMovieGrid();
+            renderHeroBanner();
+        } else if (currentView === 'search') {
+            renderSearchGrid(mediaFiles, 'In your library');
+        }
+    }, Math.max(1000, earliest - Date.now()));
+}
+
 function pumpMetadataQueue() {
     while (metadataActive < MAX_METADATA_ACTIVE && metadataQueue.length > 0) {
         const job = metadataQueue.shift();
@@ -3737,6 +3879,7 @@ function pumpMetadataQueue() {
         Promise.resolve(lookup).then(data => {
             if (!data) {
                 failedMetadataUntil.set(job.key, Date.now() + METADATA_RETRY_MS);
+                scheduleMetadataRetry();
                 return;
             }
             failedMetadataUntil.delete(job.key);
